@@ -192,3 +192,17 @@ func TestResolveContentPolicyRetainOffKeepsCurrentBehaviour(t *testing.T) {
 	assert.False(t, policy.storeContent)
 	assert.False(t, policy.hidden)
 }
+
+
+func TestResolveContentPolicyMCPClientDisableOverridesPerRequestAndVK(t *testing.T) {
+	p := policyTestPlugin(boolPtr(false), nil, true)
+
+	policy := p.resolveContentPolicy(policyCtx(true, map[schemas.BifrostContextKey]bool{
+		schemas.BifrostContextKeyGovernanceDisableContentLogging: false,
+		schemas.BifrostContextKeyDisableContentLogging:           false,
+		schemas.BifrostContextKeyMCPClientDisableContentLogging:  true,
+	}))
+	assert.False(t, policy.storeContent)
+	assert.False(t, policy.hidden)
+	assert.False(t, policy.visible())
+}

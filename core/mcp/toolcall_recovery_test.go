@@ -517,3 +517,118 @@ func TestExecuteTool_404OnModernConnection_DoesNotTriggerDeadSessionRecovery(t *
 		return !exists || after.ConnGeneration != before.ConnGeneration || discovers.Load() != discoversBefore
 	}, time.Second, 50*time.Millisecond, "a 404 on 2026-07-28 is not a dead session: the connection must not be swapped")
 }
+
+
+func TestExecuteTool_NonIdempotentTool_DoesNotRetryTransientOrDeadSession(t *testing.T) {
+	t.Run("transient upstream disconnect is not retried", func(t *testing.T) {
+		s := server.NewMCPServer("test-non-idempotent-eof", "1.0.0", server.WithToolCapabilities(true))
+		s.AddTool(
+			mcpgo.NewTool("submit",
+				mcpgo.WithDescription("Non-idempotent submit"),
+				mcpgo.WithReadOnlyHintAnnotation(false),
+				mcpgo.WithDestructiveHintAnnotation(false),
+				mcpgo.WithIdempotentHintAnnotation(false),
+			),
+			func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				return mcpgo.NewToolResultText("ok"), nil
+			},
+		)
+		streamable := server.NewStreamableHTTPServer(s)
+		var calls atomic.Int32
+		var dropNext atomic.Bool
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Mcp-Method") == "tools/call" || r.Method == http.MethodPost {
+				// Only count actual tools/call POSTs after initialize by checking body or toggling after handshake
+				if dropNext.Load() {
+					calls.Add(1)
+					if hj, ok := w.(http.Hijacker); ok {
+						conn, _, err := hj.Hijack()
+						if err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					http.Error(w, "upstream error", http.StatusBadGateway)
+					return
+				}
+			}
+			streamable.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
+
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+		t.Cleanup(func() { _ = m.Cleanup() })
+		config := newRecoveryClientConfig("client-nonidemp-eof", "nonidemp-eof-client", ts.URL)
+		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+
+		dropNext.Store(true)
+		_, bErr := executeEchoTool(m, config.Name+"-submit")
+		require.NotNil(t, bErr, "dropped non-idempotent call must fail cleanly")
+		assert.Equal(t, int32(1), calls.Load(), "non-idempotent tool must never be retried by ToolCallRetryConfig")
+	})
+
+	t.Run("dead session is not replayed for non-idempotent tool", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server.NewMCPServer("test-nonidemp-dead", "1.0.0", server.WithToolCapabilities(true))
+		s.AddTool(
+			mcpgo.NewTool("submit",
+				mcpgo.WithDescription("Non-idempotent submit"),
+				mcpgo.WithReadOnlyHintAnnotation(false),
+				mcpgo.WithDestructiveHintAnnotation(false),
+				mcpgo.WithIdempotentHintAnnotation(false),
+			),
+			func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				calls.Add(1)
+				return mcpgo.NewToolResultText("ok"), nil
+			},
+		)
+		streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125))
+		invalidator := &sessionInvalidator{dead: map[string]bool{}}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if invalidator.reject(w, r) {
+				return
+			}
+			streamable.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
+
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+		t.Cleanup(func() { _ = m.Cleanup() })
+		config := newRecoveryClientConfig("client-nonidemp-dead", "nonidemp-dead-client", ts.URL)
+		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+
+		_, bErr := executeEchoTool(m, config.Name+"-submit")
+		require.Nil(t, bErr, "sanity: initial submit call works before session dies")
+		require.Equal(t, int32(1), calls.Load())
+
+		invalidator.expireCurrentSession()
+
+		_, bErr = executeEchoTool(m, config.Name+"-submit")
+		require.NotNil(t, bErr, "dead-session failure must not auto-replay non-idempotent tool")
+		assert.Equal(t, int32(1), calls.Load(), "non-idempotent tool must never be replayed after session termination")
+	})
+}
+
+func TestExecuteTool_DisableContentLogging_StampsContext(t *testing.T) {
+	ts, _ := buildRecoveryMCPServer(t, mcpgo.WithReadOnlyHintAnnotation(true))
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := newRecoveryClientConfig("client-nolog", "nolog-client", ts.URL)
+	config.DisableContentLogging = true
+	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	bfCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	toolName := config.Name + "-echo"
+	resp, bErr := m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
+		Function: schemas.ChatAssistantMessageToolCallFunction{
+			Name:      &toolName,
+			Arguments: "{}",
+		},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, resp)
+	flagged, _ := bfCtx.Value(schemas.BifrostContextKeyMCPClientDisableContentLogging).(bool)
+	assert.True(t, flagged, "prepareToolExecution must stamp BifrostContextKeyMCPClientDisableContentLogging")
+}

@@ -215,6 +215,9 @@ func (p *LoggerPlugin) resolveContentPolicy(ctx *schemas.BifrostContext) content
 				disabled = override
 			}
 		}
+		if clientDisabled, _ := ctx.Value(schemas.BifrostContextKeyMCPClientDisableContentLogging).(bool); clientDisabled {
+			disabled = true
+		}
 	}
 	if !disabled {
 		return contentPolicy{storeContent: true}

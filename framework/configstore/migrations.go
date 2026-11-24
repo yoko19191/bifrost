@@ -594,6 +594,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_budget_business_unit_id_column"}, run: migrationAddBudgetBusinessUnitIDColumn},
 	{IDs: []string{"add_budget_business_unit_id_index"}, run: migrationAddBudgetBusinessUnitIDIndex},
 	{IDs: []string{"add_databricks_scopes_column"}, run: migrationAddDatabricksScopesColumn},
+	{IDs: []string{"add_mcp_client_disable_content_logging_column"}, run: migrationAddMCPClientDisableContentLoggingColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17237,6 +17238,28 @@ func budgetBusinessUnitIDIndexMigration(ctx context.Context, id string) *migrato
 
 // migrationAddDatabricksScopesColumn adds the databricks_scopes column to config_keys. There is
 // nothing to backfill: a NULL column keeps the key on the all-apis default it already requested.
+// migrationAddMCPClientDisableContentLoggingColumn adds config_mcp_clients.disable_content_logging.
+func migrationAddMCPClientDisableContentLoggingColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_client_disable_content_logging_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return addColumnIfNotExists(tx, logger, &tables.TableMCPClient{}, "disable_content_logging")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "disable_content_logging")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running mcp client disable content logging migration: %s", err.Error())
+	}
+	return nil
+}
+
 func migrationAddDatabricksScopesColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_databricks_scopes_column"
 	logger.Info("[configstore] starting migration %s", migrationName)

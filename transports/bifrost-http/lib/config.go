@@ -3276,6 +3276,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolExecutionTimeout:   int(math.Ceil(clientConfig.ToolExecutionTimeout.Seconds())),
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
+		DisableContentLogging:  clientConfig.DisableContentLogging,
 		Disabled:               clientConfig.Disabled,
 		DiscoveredTools:        clientConfig.DiscoveredTools,
 		DiscoveredInstructions: clientConfig.DiscoveredInstructions,
@@ -8523,6 +8524,23 @@ func (c *Config) GetMCPClientBySlug(slug string) (clientID, clientName string, o
 	return "", "", false
 }
 
+// MCPClientDisableContentLogging reports whether the enabled MCP client identified
+// by clientID is configured with disable_content_logging.
+func (c *Config) MCPClientDisableContentLogging(clientID string) bool {
+	c.muMCP.RLock()
+	defer c.muMCP.RUnlock()
+
+	if c.MCPConfig == nil || clientID == "" {
+		return false
+	}
+	for _, client := range c.MCPConfig.ClientConfigs {
+		if client != nil && client.ID == clientID && !client.Disabled {
+			return client.DisableContentLogging
+		}
+	}
+	return false
+}
+
 // ReplaceEnabledAgents atomically replaces enabled registration policy state.
 func (c *Config) ReplaceEnabledAgents(agents map[string]bool) {
 	c.muEnabledAgents.Lock()
@@ -10010,6 +10028,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string, updatedConfig *
 	c.MCPConfig.ClientConfigs[configIndex].MaxInstructionsLength = updatedConfig.MaxInstructionsLength
 	c.MCPConfig.ClientConfigs[configIndex].TLSConfig = updatedConfig.TLSConfig
 	c.MCPConfig.ClientConfigs[configIndex].AllowByDefault = updatedConfig.AllowByDefault
+	c.MCPConfig.ClientConfigs[configIndex].DisableContentLogging = updatedConfig.DisableContentLogging
 	c.MCPConfig.ClientConfigs[configIndex].Disabled = updatedConfig.Disabled
 	c.MCPConfig.ClientConfigs[configIndex].PerUserHeaderKeys = updatedConfig.PerUserHeaderKeys
 	c.MCPConfig.ClientConfigs[configIndex].TokenExchange = updatedConfig.TokenExchange

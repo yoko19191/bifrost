@@ -172,7 +172,19 @@ func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *
 	if err := checkToolExecutionPermitted(ctx, state, toolName, m.logger); err != nil {
 		return nil, nil, nil, err
 	}
-	toolMeta := discovery.GetTools()[toolName].MCP
+	if state.ExecutionConfig != nil && state.ExecutionConfig.DisableContentLogging {
+		ctx.SetValue(schemas.BifrostContextKeyMCPClientDisableContentLogging, true)
+	}
+	discoveredTool := discovery.GetTools()[toolName]
+	if discoveredTool.Annotations != nil {
+		readOnly := discoveredTool.Annotations.ReadOnlyHint != nil && *discoveredTool.Annotations.ReadOnlyHint
+		if !readOnly &&
+			((discoveredTool.Annotations.DestructiveHint != nil && *discoveredTool.Annotations.DestructiveHint) ||
+				(discoveredTool.Annotations.IdempotentHint != nil && !*discoveredTool.Annotations.IdempotentHint)) {
+			ctx.SetValue(schemas.BifrostContextKeyMCPNonIdempotentTool, true)
+		}
+	}
+	toolMeta := discoveredTool.MCP
 	// Marked before the app-only refusal, so a refused call's log says why.
 	if toolMeta != nil {
 		if toolMeta.UIResourceURI != "" {

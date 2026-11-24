@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -347,4 +348,31 @@ func TestSyncMCPLibrarySkipsEntriesThePublishAPIRejects(t *testing.T) {
 		names = append(names, e.Name)
 	}
 	require.Equal(t, []string{"Valid HTTP", "Valid STDIO"}, names)
+}
+
+
+func TestScientificCatalogEntriesExcludeKEGG(t *testing.T) {
+	var foundGenesOntologies bool
+	for _, entry := range builtinScientificMCPDefs {
+		require.NotContains(t, strings.ToLower(entry.Description), "kegg", "description for %s must not reference KEGG", entry.Slug)
+		for _, tag := range entry.Tags {
+			require.NotContains(t, strings.ToLower(tag), "kegg", "tag %q for %s must not reference KEGG", tag, entry.Slug)
+		}
+		for _, tool := range entry.Tools {
+			require.NotContains(t, strings.ToLower(tool), "kegg", "tool %q for %s must not reference KEGG", tool, entry.Slug)
+		}
+		if entry.Slug == "bio-tools-genes-ontologies" {
+			foundGenesOntologies = true
+			require.Equal(t, []string{
+				"query_genes",
+				"list_ontologies",
+				"search_ontology_terms",
+				"get_ontology_term",
+				"get_go_annotations",
+				"get_uniprot_entries",
+				"map_reactome_pathways",
+			}, entry.Tools)
+		}
+	}
+	require.True(t, foundGenesOntologies)
 }

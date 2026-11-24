@@ -984,6 +984,7 @@ type MCPClientConfig struct {
 	ToolExecutionTimeout   time.Duration      `json:"tool_execution_timeout,omitempty"`  // Per-client override for tool execution timeout (0 = use global from tool_manager_config)
 	MaxInstructionsLength  int                `json:"max_instructions_length,omitempty"` // Per-client override for the forwarded instruction byte cap (0 = use global from tool_manager_config)
 	ToolPricing            map[string]float64 `json:"tool_pricing,omitempty"`            // Tool pricing for each tool (cost per execution)
+	DisableContentLogging  bool               `json:"disable_content_logging,omitempty"` // Whether MCP tool arguments/results/errors should be omitted from MCPToolLog
 	Disabled               bool               `json:"disabled"`                          // Whether the client is intentionally disabled (stops connection and workers)
 	ConfigHash             string             `json:"-"`                                 // Config hash for reconciliation (not serialized)
 	// AllowByDefault opens the client to every caller that has not been assigned it explicitly: all

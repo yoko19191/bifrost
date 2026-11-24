@@ -931,6 +931,11 @@ func (m *ToolsManager) executeToolInternal(
 	// (ToolCallRetryConfig's configured classifier) already treats
 	// auth-shaped failures as non-retryable. Those fail immediately here
 	// with zero retries and reach the isAuthFailure check below unchanged.
+	nonIdempotent, _ := ctx.Value(schemas.BifrostContextKeyMCPNonIdempotentTool).(bool)
+	retryConfig := ToolCallRetryConfig
+	if nonIdempotent {
+		retryConfig = RetryConfig{MaxRetries: 0}
+	}
 	toolWait := schemas.BeginUpstreamWait(ctx)
 	var toolResponse *mcp.CallToolResult
 	callErr := ExecuteWithRetry(
@@ -940,7 +945,7 @@ func (m *ToolsManager) executeToolInternal(
 			toolResponse, err = CallUpstreamTool(toolCtx, clientConn, callRequest, true)
 			return err
 		},
-		ToolCallRetryConfig,
+		retryConfig,
 		m.logger,
 	)
 	toolWait.End()
@@ -1102,8 +1107,8 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	// is common (both hints are optional per spec) and treating it as safe
 	// to retry would auto-retry an actually-destructive tool whose server
 	// simply never set the hint.
-	retryOptedOut := false
-	if state != nil {
+	retryOptedOut, _ := ctx.Value(schemas.BifrostContextKeyMCPNonIdempotentTool).(bool)
+	if state != nil && !retryOptedOut {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
 			readOnly := false
 			destructive := true

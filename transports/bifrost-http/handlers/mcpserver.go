@@ -777,9 +777,12 @@ func mcpAuthRequiredToolResult(authReq *schemas.MCPAuthRequiredError) string {
 // governed, so a client slug is served whole, as /mcp serves it.
 func (h *MCPServerHandler) admitBySlug(bifrostCtx *schemas.BifrostContext, slug string, access schemas.Access) *mcpRefusal {
 	if h.admitter == nil {
-		if _, clientName, found := h.config.GetMCPClientBySlug(slug); found {
+		if clientID, clientName, found := h.config.GetMCPClientBySlug(slug); found {
 			bifrostCtx.SetValue(schemas.MCPContextKeyIncludeTools, []string{clientName + "-*"})
 			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, clientName)
+			if h.config.MCPClientDisableContentLogging(clientID) {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyMCPClientDisableContentLogging, true)
+			}
 			return nil
 		}
 		return &mcpRefusal{status: fasthttp.StatusForbidden, message: "access_denied"}
@@ -791,8 +794,11 @@ func (h *MCPServerHandler) admitBySlug(bifrostCtx *schemas.BifrostContext, slug 
 	}
 	if served, ok := h.admitter.MCPClientToolAccess(bifrostCtx, slug, access); ok {
 		bifrostCtx.SetValue(schemas.MCPContextKeyIncludeTools, served)
-		if _, clientName, found := h.config.GetMCPClientBySlug(slug); found {
+		if clientID, clientName, found := h.config.GetMCPClientBySlug(slug); found {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, clientName)
+			if h.config.MCPClientDisableContentLogging(clientID) {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyMCPClientDisableContentLogging, true)
+			}
 		}
 		return nil
 	}

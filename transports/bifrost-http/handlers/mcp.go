@@ -860,6 +860,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		ToolExecutionTimeout:   int(clientConfig.ToolExecutionTimeout / time.Second),
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
+		DisableContentLogging:  clientConfig.DisableContentLogging,
 		PerUserHeaderKeys:      clientConfig.PerUserHeaderKeys,
 		DiscoveredTools:        clientConfig.DiscoveredTools,
 		Disabled:               clientConfig.Disabled,
@@ -1069,6 +1070,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		ToolExecutionTimeout:   int(clientConfig.ToolExecutionTimeout / time.Second),
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
+		DisableContentLogging:  clientConfig.DisableContentLogging,
 		TokenExchange:          clientConfig.TokenExchange,
 		DiscoveredTools:        clientConfig.DiscoveredTools,
 		Disabled:               clientConfig.Disabled,
@@ -1996,6 +1998,7 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 			MaxInstructionsLength:  dbClient.MaxInstructionsLength,
 			ToolPricing:            dbClient.ToolPricing,
 			AllowByDefault:         dbClient.AllowByDefault,
+			DisableContentLogging:  dbClient.DisableContentLogging,
 			Disabled:               dbClient.Disabled,
 			PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 			TokenExchange:          dbClient.TokenExchange,
@@ -2347,6 +2350,7 @@ const maxToolSyncIntervalMinutes = int64(math.MaxInt64) / int64(time.Minute)
 type MCPClientUpdateRequest struct {
 	Name                   *string                         `json:"name,omitempty"`
 	Disabled               *bool                           `json:"disabled,omitempty"`
+	DisableContentLogging  *bool                           `json:"disable_content_logging,omitempty"`
 	AllowByDefault         *bool                           `json:"allow_by_default,omitempty"`
 	IsCodeModeClient       *bool                           `json:"is_code_mode_client,omitempty"`
 	IsPingAvailable        *bool                           `json:"is_ping_available,omitempty"`
@@ -2857,6 +2861,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			Headers:                req.Headers,
 			AllowedExtraHeaders:    req.AllowedExtraHeaders,
 			AllowByDefault:         req.AllowByDefault,
+			DisableContentLogging:  req.DisableContentLogging,
 		}
 
 		// Verify connection and discover tools using the admin's sample
@@ -3015,6 +3020,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			Headers:                req.Headers,
 			AllowedExtraHeaders:    req.AllowedExtraHeaders,
 			AllowByDefault:         req.AllowByDefault,
+			DisableContentLogging:  req.DisableContentLogging,
 		}
 
 		// Resolve an admin credential for synchronous verification + tool
@@ -3162,6 +3168,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			Headers:                req.Headers,
 			AllowedExtraHeaders:    req.AllowedExtraHeaders,
 			AllowByDefault:         req.AllowByDefault,
+			DisableContentLogging:  req.DisableContentLogging,
 		}
 
 		if err := h.oauthHandler.StorePendingMCPClient(flowInitiation.OauthConfigID, pendingConfig); err != nil {
@@ -3251,6 +3258,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			Headers:                req.Headers,
 			AllowedExtraHeaders:    req.AllowedExtraHeaders,
 			AllowByDefault:         req.AllowByDefault,
+			DisableContentLogging:  req.DisableContentLogging,
 		}
 
 		// Store pending config in database (associated with oauth_config_id for multi-instance support)
@@ -3308,6 +3316,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		ToolExecutionTimeout:   resolvedToolExecutionTimeout,
 		MaxInstructionsLength:  resolvedMaxInstructionsLength,
 		AllowByDefault:         req.AllowByDefault,
+		DisableContentLogging:  req.DisableContentLogging,
 	}
 	if preparedOpenAPI != nil {
 		schemasConfig.OpenAPIConfig = preparedOpenAPI.config
@@ -3439,6 +3448,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	disabled := existingConfig.Disabled
 	if req.Disabled != nil {
 		disabled = *req.Disabled
+	}
+	disableContentLogging := existingConfig.DisableContentLogging
+	if req.DisableContentLogging != nil {
+		disableContentLogging = *req.DisableContentLogging
 	}
 	allowByDefault := req.resolvedAllowByDefault(existingConfig.AllowByDefault)
 	isCodeMode := existingConfig.IsCodeModeClient
@@ -3988,6 +4001,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		AuthType:               string(existingConfig.AuthType),
 		OauthConfigID:          existingConfig.OauthConfigID,
 		AllowByDefault:         allowByDefault,
+		DisableContentLogging:  disableContentLogging,
 		Disabled:               disabled,
 		PerUserHeaderKeys:      perUserHeaderKeys,
 		TokenExchange:          tokenExchange,
@@ -4090,6 +4104,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		MaxInstructionsLength:  resolvedMaxInstructionsLength,
 		ToolPricing:            toolPricing,
 		AllowByDefault:         allowByDefault,
+		DisableContentLogging:  disableContentLogging,
 		Disabled:               disabled,
 		PerUserHeaderKeys:      perUserHeaderKeys,
 		TokenExchange:          tokenExchange,
@@ -4788,6 +4803,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		ToolExecutionTimeout:   int(clientConfig.ToolExecutionTimeout / time.Second),
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
+		DisableContentLogging:  clientConfig.DisableContentLogging,
 		PerUserHeaderKeys:      clientConfig.PerUserHeaderKeys,
 		DiscoveredTools:        clientConfig.DiscoveredTools,
 		Disabled:               clientConfig.Disabled,
@@ -5090,6 +5106,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				ToolExecutionTimeout:   int(mcpClientConfig.ToolExecutionTimeout / time.Second),
 				MaxInstructionsLength:  mcpClientConfig.MaxInstructionsLength,
 				AllowByDefault:         mcpClientConfig.AllowByDefault,
+				DisableContentLogging:  mcpClientConfig.DisableContentLogging,
 				PerUserHeaderKeys:      mcpClientConfig.PerUserHeaderKeys,
 				DiscoveredTools:        mcpClientConfig.DiscoveredTools,
 				Disabled:               mcpClientConfig.Disabled,
@@ -5230,6 +5247,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			MaxInstructionsLength:  mcpClientConfig.MaxInstructionsLength,
 			TLSConfig:              mcpClientConfig.TLSConfig,
 			AllowByDefault:         mcpClientConfig.AllowByDefault,
+			DisableContentLogging:  mcpClientConfig.DisableContentLogging,
 			DiscoveredTools:        mcpClientConfig.DiscoveredTools,
 			Disabled:               mcpClientConfig.Disabled,
 		}

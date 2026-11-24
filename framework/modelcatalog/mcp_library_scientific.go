@@ -308,18 +308,17 @@ var builtinScientificMCPDefs = []scientificMCPDef{
 	},
 	{
 		Slug:         "bio-tools-genes-ontologies",
-		Name:         "Bio-Tools: UniProt & GO & Reactome & KEGG (基因功能本体与代谢通路)",
+		Name:         "Bio-Tools: UniProt & GO & Reactome (基因功能本体与信号通路)",
 		ClientName:   "bio_genes_ontologies",
 		EndpointSlug: "genes-ontologies",
 		PackageName:  "mcp_genes_ontologies",
-		Description:  "整合 MyGene.info 基因注释、EMBL-EBI OLS 本体检索（GO/HP/MONDO/UBERON）、QuickGO 功能注释、UniProtKB 蛋白条目、Reactome 信号通路映射与 KEGG 代谢通路。免凭证即用，独立 HTTP 路径：/mcp/genes-ontologies",
+		Description:  "整合 MyGene.info 基因注释、EMBL-EBI OLS 本体检索（GO/HP/MONDO/UBERON）、QuickGO 功能注释、UniProtKB 蛋白条目与 Reactome 信号通路映射。免凭证即用，独立 HTTP 路径：/mcp/genes-ontologies",
 		Subcategory:  "蛋白结构与通路",
 		DocsURL:      "https://www.uniprot.org/",
-		Tags:         []string{"scientific", "pathways", "uniprot", "gene-ontology", "reactome", "kegg"},
+		Tags:         []string{"scientific", "pathways", "uniprot", "gene-ontology", "reactome"},
 		Tools: []string{
 			"query_genes", "list_ontologies", "search_ontology_terms", "get_ontology_term",
 			"get_go_annotations", "get_uniprot_entries", "map_reactome_pathways",
-			"get_kegg_entries", "search_kegg", "link_kegg_ids",
 		},
 	},
 	{

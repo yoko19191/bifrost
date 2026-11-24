@@ -2375,6 +2375,7 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 			ToolExecutionTimeout:  updatedConfig.ToolExecutionTimeout,
 			MaxInstructionsLength: updatedConfig.MaxInstructionsLength,
 			AllowByDefault:        updatedConfig.AllowByDefault,
+			DisableContentLogging: updatedConfig.DisableContentLogging,
 			Disabled:              updatedConfig.Disabled,
 			TLSConfig:             updatedConfig.TLSConfig.Clone(),
 			PerUserHeaderKeys:     slices.Clone(updatedConfig.PerUserHeaderKeys),
