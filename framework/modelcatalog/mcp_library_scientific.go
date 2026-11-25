@@ -61,7 +61,7 @@ var builtinScientificMCPDefs = []scientificMCPDef{
 		ClientName:          "bio_all",
 		EndpointSlug:        "bio",
 		PackageName:         "mcp_bio",
-		Description:         "单进程聚合全部 23 个生命科学领域的 232 个科研工具（涵盖 PubMed、ChEMBL、gnomAD、ClinVar、PDB、AlphaFold、GTEx、OpenTargets、ClinicalTrials 等）。默认推荐开启 Starlark Code Mode 以节省 95% 上下文 Token。HTTP 路径：/mcp/bio",
+		Description:         "单进程聚合全部 24 个生命科学领域的 232 个科研工具（涵盖 PubMed、ChEMBL、gnomAD、ClinVar、PDB、AlphaFold、GTEx、OpenTargets、ClinicalTrials 等）。默认推荐开启 Starlark Code Mode 以节省 95% 上下文 Token。HTTP 路径：/mcp/bio",
 		Subcategory:         "全量聚合套件",
 		DocsURL:             "https://modelcontextprotocol.io",
 		Tags:                []string{"scientific", "bioinformatics", "all-in-one", "genomics", "chemistry", "clinical"},
@@ -221,21 +221,34 @@ var builtinScientificMCPDefs = []scientificMCPDef{
 	},
 	{
 		Slug:         "bio-tools-clinical-genomics",
-		Name:         "Bio-Tools: ClinGen & CIViC & OpenTargets (临床基因组与靶点发现)",
+		Name:         "Bio-Tools: ClinGen & CIViC (临床基因组与肿瘤变异证据)",
 		ClientName:   "bio_clinical_genomics",
 		EndpointSlug: "clinical-genomics",
 		PackageName:  "mcp_clinical_genomics",
-		Description:  "整合 ClinGen（基因-疾病有效性、剂量敏感性、临床可干预性）、CIViC（肿瘤体细胞突变靶向药敏感/耐药临床证据）与 Open Targets（靶点-疾病关联评分与管线药物）。免凭证即用，独立 HTTP 路径：/mcp/clinical-genomics",
+		Description:  "整合 ClinGen（基因-疾病有效性、剂量敏感性、临床可干预性）与 CIViC（肿瘤体细胞突变靶向药敏感/耐药临床证据）。免凭证即用，独立 HTTP 路径：/mcp/clinical-genomics",
 		Subcategory:  "基因组与临床变异",
-		DocsURL:      "https://platform.opentargets.org/",
-		Tags:         []string{"scientific", "clinical-genomics", "clingen", "civic", "opentargets", "oncology"},
+		DocsURL:      "https://clinicalgenome.org/",
+		Tags:         []string{"scientific", "clinical-genomics", "clingen", "civic", "oncology"},
 		Tools: []string{
 			"clingen_gene_validity", "clingen_dosage_sensitivity", "clingen_actionability",
 			"clingen_variant_classifications", "civic_search_genes", "civic_gene_variants", "civic_get_variant",
 			"civic_search_variants", "civic_get_evidence_item", "civic_search_evidence", "civic_get_assertion",
 			"civic_search_assertions", "civic_get_molecular_profile", "civic_search_molecular_profiles",
-			"civic_search_diseases", "civic_search_therapies", "open_targets_graphql",
-			"open_targets_disease_drugs", "open_targets_disease_targets", "open_targets_drug",
+			"civic_search_diseases", "civic_search_therapies",
+		},
+	},
+	{
+		Slug:         "bio-tools-open-targets",
+		Name:         "Bio-Tools: Open Targets (靶点-疾病关联与药物管线)",
+		ClientName:   "bio_open_targets",
+		EndpointSlug: "open-targets",
+		PackageName:  "mcp_open_targets",
+		Description:  "对接 Open Targets Platform GraphQL API，查询靶点-疾病关联评分、已知及临床在研药物、作用机制与多组学遗传证据。免凭证即用，独立 HTTP 路径：/mcp/open-targets",
+		Subcategory:  "基因组与临床变异",
+		DocsURL:      "https://platform.opentargets.org/",
+		Tags:         []string{"scientific", "open-targets", "opentargets", "drug-discovery", "target-prioritization", "genomics"},
+		Tools: []string{
+			"open_targets_graphql", "open_targets_disease_drugs", "open_targets_disease_targets", "open_targets_drug",
 		},
 	},
 	{
@@ -472,7 +485,7 @@ var builtinScientificMCPDefs = []scientificMCPDef{
 	},
 }
 
-// SeedBuiltinScientificMCPLibrary upserts the 24 built-in bio-tools scientific MCP
+// SeedBuiltinScientificMCPLibrary upserts the 25 built-in bio-tools scientific MCP
 // server templates into the mcp_library catalog table. Tombstoned (deleted_at != nil)
 // or user-customized rows are respected.
 func SeedBuiltinScientificMCPLibrary(ctx context.Context, store configstore.ConfigStore) (int, error) {

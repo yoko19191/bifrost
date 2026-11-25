@@ -376,3 +376,39 @@ func TestScientificCatalogEntriesExcludeKEGG(t *testing.T) {
 	}
 	require.True(t, foundGenesOntologies)
 }
+
+func TestScientificCatalogEntriesSplitOpenTargets(t *testing.T) {
+	var clinicalGenomics, openTargets *scientificMCPDef
+	for i := range builtinScientificMCPDefs {
+		entry := &builtinScientificMCPDefs[i]
+		switch entry.Slug {
+		case "bio-tools-clinical-genomics":
+			clinicalGenomics = entry
+		case "bio-tools-open-targets":
+			openTargets = entry
+		}
+	}
+
+	require.NotNil(t, clinicalGenomics, "bio-tools-clinical-genomics must exist")
+	require.Len(t, clinicalGenomics.Tools, 16)
+	require.NotContains(t, strings.ToLower(clinicalGenomics.Description), "open targets")
+	require.NotContains(t, strings.ToLower(clinicalGenomics.Description), "opentargets")
+	for _, tag := range clinicalGenomics.Tags {
+		require.NotContains(t, strings.ToLower(tag), "opentarget")
+		require.NotContains(t, strings.ToLower(tag), "open-target")
+	}
+	for _, tool := range clinicalGenomics.Tools {
+		require.NotContains(t, tool, "open_targets")
+	}
+
+	require.NotNil(t, openTargets, "bio-tools-open-targets must exist")
+	require.Equal(t, "bio_open_targets", openTargets.ClientName)
+	require.Equal(t, "open-targets", openTargets.EndpointSlug)
+	require.Equal(t, "mcp_open_targets", openTargets.PackageName)
+	require.Equal(t, []string{
+		"open_targets_graphql",
+		"open_targets_disease_drugs",
+		"open_targets_disease_targets",
+		"open_targets_drug",
+	}, openTargets.Tools)
+}
