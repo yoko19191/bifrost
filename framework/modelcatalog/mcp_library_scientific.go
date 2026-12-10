@@ -50,8 +50,9 @@ type scientificMCPDef struct {
 	Tags                []string
 	OptionalEnvs        []string
 	EnvHints            map[string]string
-	Tools               []string
-	RecommendedCodeMode bool
+	Tools                []string
+	RecommendedCodeMode  bool
+	ToolExecutionTimeout int
 }
 
 var builtinScientificMCPDefs = []scientificMCPDef{
@@ -248,19 +249,20 @@ var builtinScientificMCPDefs = []scientificMCPDef{
 		DocsURL:      "https://platform.opentargets.org/",
 		Tags:         []string{"scientific", "open-targets", "opentargets", "drug-discovery", "target-prioritization", "genomics"},
 		Tools: []string{
-			"open_targets_graphql", "open_targets_disease_drugs", "open_targets_disease_targets", "open_targets_drug",
+			"open_targets_graphql", "batch_locus_disease_evidence", "open_targets_disease_drugs", "open_targets_disease_targets", "open_targets_drug",
 		},
 	},
 	{
-		Slug:         "bio-tools-human-genetics",
-		Name:         "Bio-Tools: GWAS Catalog & FinnGen (人类遗传关联与 PheWAS)",
-		ClientName:   "bio_human_genetics",
-		EndpointSlug: "human-genetics",
-		PackageName:  "mcp_human_genetics",
-		Description:  "对接 NHGRI-EBI GWAS Catalog、eQTL Catalogue 与 PheWeb/FinnGen 生物银行，检索变异/基因/表型的全基因组显著关联（GWAS）与跨表型关联（PheWAS）。免凭证即用，独立 HTTP 路径：/mcp/human-genetics",
-		Subcategory:  "基因组与临床变异",
-		DocsURL:      "https://www.ebi.ac.uk/gwas/",
-		Tags:         []string{"scientific", "genetics", "gwas", "phewas", "finngen", "eqtl"},
+		Slug:                 "bio-tools-human-genetics",
+		Name:                 "Bio-Tools: GWAS Catalog & FinnGen (人类遗传关联与 PheWAS)",
+		ClientName:           "bio_human_genetics",
+		EndpointSlug:         "human-genetics",
+		PackageName:          "mcp_human_genetics",
+		Description:          "对接 NHGRI-EBI GWAS Catalog、eQTL Catalogue 与 PheWeb/FinnGen 生物银行，检索变异/基因/表型的全基因组显著关联（GWAS）与跨表型关联（PheWAS）。免凭证即用，独立 HTTP 路径：/mcp/human-genetics",
+		Subcategory:          "基因组与临床变异",
+		DocsURL:              "https://www.ebi.ac.uk/gwas/",
+		Tags:                 []string{"scientific", "genetics", "gwas", "phewas", "finngen", "eqtl"},
+		ToolExecutionTimeout: 60,
 		Tools: []string{
 			"gwas_associations_for_variant", "gwas_associations_for_gene", "gwas_associations_for_trait",
 			"gwas_search_traits", "gwas_search_studies", "gwas_get_study", "gwas_get_variant",
@@ -527,7 +529,10 @@ func SeedBuiltinScientificMCPLibrary(ctx context.Context, store configstore.Conf
 				"http_endpoint_path":    "/mcp/" + def.EndpointSlug,
 			}
 			if def.Slug == "bio-tools-all-in-one" {
-				metadata["tool_count"] = 232
+				metadata["tool_count"] = 233
+			}
+			if def.ToolExecutionTimeout > 0 {
+				metadata["tool_execution_timeout"] = def.ToolExecutionTimeout
 			}
 
 			row := &configstoreTables.TableMCPLibrary{

@@ -595,6 +595,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_budget_business_unit_id_index"}, run: migrationAddBudgetBusinessUnitIDIndex},
 	{IDs: []string{"add_databricks_scopes_column"}, run: migrationAddDatabricksScopesColumn},
 	{IDs: []string{"add_mcp_client_disable_content_logging_column"}, run: migrationAddMCPClientDisableContentLoggingColumn},
+	{IDs: []string{"set_bio_human_genetics_timeout_60s"}, run: migrationSetBioHumanGeneticsTimeout},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17287,6 +17288,35 @@ func migrationAddDatabricksScopesColumn(ctx context.Context, db *gorm.DB, logger
 				return fmt.Errorf("failed to drop databricks_scopes column: %w", err)
 			}
 			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationSetBioHumanGeneticsTimeout raises the default tool_execution_timeout
+// from 0 (global 30s) to 60s for bio_human_genetics so slow EBI GWAS Catalog
+// queries do not spuriously time out at 30s. Non-destructive: preserves any
+// explicit non-zero operator override.
+func migrationSetBioHumanGeneticsTimeout(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "set_bio_human_genetics_timeout_60s"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).
+				Model(&tables.TableMCPClient{}).
+				Where("name = ? AND tool_execution_timeout = 0", "bio_human_genetics").
+				Update("tool_execution_timeout", 60).Error
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).
+				Model(&tables.TableMCPClient{}).
+				Where("name = ? AND tool_execution_timeout = 60", "bio_human_genetics").
+				Update("tool_execution_timeout", 0).Error
 		},
 	}})
 	if err := m.Migrate(); err != nil {

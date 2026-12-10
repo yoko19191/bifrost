@@ -378,7 +378,7 @@ func TestScientificCatalogEntriesExcludeKEGG(t *testing.T) {
 }
 
 func TestScientificCatalogEntriesSplitOpenTargets(t *testing.T) {
-	var clinicalGenomics, openTargets *scientificMCPDef
+	var clinicalGenomics, openTargets, humanGenetics *scientificMCPDef
 	for i := range builtinScientificMCPDefs {
 		entry := &builtinScientificMCPDefs[i]
 		switch entry.Slug {
@@ -386,6 +386,8 @@ func TestScientificCatalogEntriesSplitOpenTargets(t *testing.T) {
 			clinicalGenomics = entry
 		case "bio-tools-open-targets":
 			openTargets = entry
+		case "bio-tools-human-genetics":
+			humanGenetics = entry
 		}
 	}
 
@@ -407,8 +409,12 @@ func TestScientificCatalogEntriesSplitOpenTargets(t *testing.T) {
 	require.Equal(t, "mcp_open_targets", openTargets.PackageName)
 	require.Equal(t, []string{
 		"open_targets_graphql",
+		"batch_locus_disease_evidence",
 		"open_targets_disease_drugs",
 		"open_targets_disease_targets",
 		"open_targets_drug",
 	}, openTargets.Tools)
+
+	require.NotNil(t, humanGenetics, "bio-tools-human-genetics must exist")
+	require.Equal(t, 60, humanGenetics.ToolExecutionTimeout)
 }
