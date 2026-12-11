@@ -3611,3 +3611,43 @@ func TestOpenAIChatRequest_MessageLevelCacheControlIngress(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, strings.Count(string(body), `"cache_control"`), "all three breakpoints must reach OpenRouter: %s", body)
 }
+
+func TestToOpenAIChatRequest_CommandCodeMapsReasoningEffort(t *testing.T) {
+	newReq := func(provider string, effort string) (*schemas.BifrostContext, *schemas.BifrostChatRequest) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+		return ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.ModelProvider(provider),
+			Model:    "deepseek/deepseek-v4.1-flash",
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			Params: &schemas.ChatParameters{
+				Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr(effort)},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		provider     string
+		inputEffort  string
+		expectEffort string
+	}{
+		{name: "commandcode none becomes off", provider: "commandcode", inputEffort: "none", expectEffort: "off"},
+		{name: "commandcode minimal becomes low", provider: "commandcode", inputEffort: "minimal", expectEffort: "low"},
+		{name: "commandcode high unchanged", provider: "commandcode", inputEffort: "high", expectEffort: "high"},
+		{name: "other custom provider none unchanged", provider: "volcengine_ark", inputEffort: "none", expectEffort: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, bifrostReq := newReq(tc.provider, tc.inputEffort)
+			out := ToOpenAIChatRequest(ctx, bifrostReq)
+			require.NotNil(t, out)
+			raw, err := providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			require.Equal(t, tc.expectEffort, gjsonString(raw, "reasoning_effort"), "wire: %s", raw)
+			require.Equal(t, tc.inputEffort, *bifrostReq.Params.Reasoning.Effort, "caller request must not be mutated for fallbacks")
+		})
+	}
+}

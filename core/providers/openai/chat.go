@@ -271,6 +271,9 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 			if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.DeepSeek {
 				openaiReq.downgradeJSONSchemaToJSONObject()
 			}
+			if strings.EqualFold(string(bifrostReq.Provider), "commandcode") {
+				openaiReq.applyCommandCodeCompatibility()
+			}
 			return openaiReq
 		}
 		openaiReq.filterOpenAISpecificParameters(caps)
@@ -455,6 +458,27 @@ func (req *OpenAIChatRequest) applyBytePlusCompatibility() {
 	maps.Copy(extraParams, req.ExtraParams)
 	extraParams["thinking"] = map[string]interface{}{"type": "disabled"}
 	req.ExtraParams = extraParams
+}
+
+// applyCommandCodeCompatibility maps canonical OpenAI/Bifrost reasoning_effort labels
+// onto CommandCode's accepted enum ("off"|"low"|"medium"|"high"|"xhigh"|"max").
+// Copies ChatReasoning before mutating so fallback providers still receive the caller's value.
+func (req *OpenAIChatRequest) applyCommandCodeCompatibility() {
+	if req.ChatParameters.Reasoning == nil || req.ChatParameters.Reasoning.Effort == nil {
+		return
+	}
+	var mapped string
+	switch *req.ChatParameters.Reasoning.Effort {
+	case schemas.ReasoningEffortNone:
+		mapped = "off"
+	case schemas.ReasoningEffortMinimal:
+		mapped = schemas.ReasoningEffortLow
+	default:
+		return
+	}
+	reasoningCopy := *req.ChatParameters.Reasoning
+	reasoningCopy.Effort = schemas.Ptr(mapped)
+	req.ChatParameters.Reasoning = &reasoningCopy
 }
 
 // applyBasetenCompatibility fits the request to Baseten's chat schema, which sets
