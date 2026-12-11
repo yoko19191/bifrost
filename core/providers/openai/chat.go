@@ -277,6 +277,9 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 			return openaiReq
 		}
 		openaiReq.filterOpenAISpecificParameters(caps)
+		if strings.EqualFold(string(bifrostReq.Provider), "commandcode") {
+			openaiReq.applyCommandCodeCompatibility()
+		}
 		return openaiReq
 	}
 }

@@ -3613,9 +3613,12 @@ func TestOpenAIChatRequest_MessageLevelCacheControlIngress(t *testing.T) {
 }
 
 func TestToOpenAIChatRequest_CommandCodeMapsReasoningEffort(t *testing.T) {
-	newReq := func(provider string, effort string) (*schemas.BifrostContext, *schemas.BifrostChatRequest) {
+	newReq := func(provider string, isCustom bool, effort string) (*schemas.BifrostContext, *schemas.BifrostChatRequest) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, isCustom)
+		if !isCustom {
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+		}
 		return ctx, &schemas.BifrostChatRequest{
 			Provider: schemas.ModelProvider(provider),
 			Model:    "deepseek/deepseek-v4.1-flash",
@@ -3632,16 +3635,20 @@ func TestToOpenAIChatRequest_CommandCodeMapsReasoningEffort(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		provider     string
+		isCustom     bool
 		inputEffort  string
 		expectEffort string
 	}{
-		{name: "commandcode none becomes off", provider: "commandcode", inputEffort: "none", expectEffort: "off"},
-		{name: "commandcode minimal becomes low", provider: "commandcode", inputEffort: "minimal", expectEffort: "low"},
-		{name: "commandcode high unchanged", provider: "commandcode", inputEffort: "high", expectEffort: "high"},
-		{name: "other custom provider none unchanged", provider: "volcengine_ark", inputEffort: "none", expectEffort: "none"},
+		{name: "commandcode (openai base) none becomes off", provider: "commandcode", isCustom: false, inputEffort: "none", expectEffort: "off"},
+		{name: "commandcode (openai base) minimal becomes low", provider: "commandcode", isCustom: false, inputEffort: "minimal", expectEffort: "low"},
+		{name: "commandcode (openai base) high unchanged", provider: "commandcode", isCustom: false, inputEffort: "high", expectEffort: "high"},
+		{name: "commandcode (custom) none becomes off", provider: "commandcode", isCustom: true, inputEffort: "none", expectEffort: "off"},
+		{name: "commandcode (custom) minimal becomes low", provider: "commandcode", isCustom: true, inputEffort: "minimal", expectEffort: "low"},
+		{name: "other custom provider none unchanged", provider: "volcengine_ark", isCustom: true, inputEffort: "none", expectEffort: "none"},
+		{name: "other openai-base custom provider none unchanged", provider: "aliyun_bailian", isCustom: false, inputEffort: "none", expectEffort: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, bifrostReq := newReq(tc.provider, tc.inputEffort)
+			ctx, bifrostReq := newReq(tc.provider, tc.isCustom, tc.inputEffort)
 			out := ToOpenAIChatRequest(ctx, bifrostReq)
 			require.NotNil(t, out)
 			raw, err := providerUtils.MarshalSorted(out)
