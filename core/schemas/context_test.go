@@ -854,3 +854,50 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 		}
 	})
 }
+
+func TestGetOrStoreCommandCodeSession(t *testing.T) {
+	t.Run("caches the first supplier result", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		defer ctx.Cancel()
+		calls := 0
+		supplier := func() string { calls++; return fmt.Sprintf("cc-%d", calls) }
+		if got := ctx.GetOrStoreCommandCodeSession(supplier); got != "cc-1" {
+			t.Fatalf("first call = %q, want cc-1", got)
+		}
+		if got := ctx.GetOrStoreCommandCodeSession(supplier); got != "cc-1" {
+			t.Fatalf("second call = %q, want cached cc-1", got)
+		}
+		if calls != 1 {
+			t.Fatalf("supplier ran %d times, want 1", calls)
+		}
+	})
+
+	t.Run("stores under BlockRestrictedWrites where SetValue is dropped", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		defer ctx.Cancel()
+		ctx.BlockRestrictedWrites()
+		ctx.SetValue(BifrostContextKeyCommandCodeSession, "forged")
+		if got := ctx.Value(BifrostContextKeyCommandCodeSession); got != nil {
+			t.Fatalf("SetValue on reserved key landed under BlockRestrictedWrites: %v", got)
+		}
+		if got := ctx.GetOrStoreCommandCodeSession(func() string { return "resolved" }); got != "resolved" {
+			t.Fatalf("GetOrStoreCommandCodeSession() = %q, want resolved", got)
+		}
+		if got := ctx.Value(BifrostContextKeyCommandCodeSession); got != "resolved" {
+			t.Fatalf("stored value = %v, want resolved", got)
+		}
+	})
+
+	t.Run("plugin-scoped context stores on the root", func(t *testing.T) {
+		root := NewBifrostContext(context.Background(), NoDeadline)
+		defer root.Cancel()
+		name := "plugin"
+		scoped := root.WithPluginScope(&name)
+		if got := scoped.GetOrStoreCommandCodeSession(func() string { return "scoped" }); got != "scoped" {
+			t.Fatalf("scoped call = %q, want scoped", got)
+		}
+		if got := root.GetOrStoreCommandCodeSession(func() string { return "other" }); got != "scoped" {
+			t.Fatalf("root call = %q, want scoped value stored on root", got)
+		}
+	})
+}

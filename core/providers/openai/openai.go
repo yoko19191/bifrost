@@ -32,6 +32,7 @@ type OpenAIProvider struct {
 	sendBackRawRequest   bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse  bool                          // Whether to include raw response in BifrostResponse
 	customProviderConfig *schemas.CustomProviderConfig // Custom provider config
+	isCommandCode        bool                          // Precomputed: whether this instance targets Command Code Provider API
 	disableStore         bool                          // Whether to force store=false on outgoing requests
 	authHTTPClient       *http.Client                  // Client for oauth_key_config token exchanges, routed through proxy_config
 	tokens               *tokencache.Cache[string]     // Tokens minted from oauth_key_config, one slot per credential
@@ -70,6 +71,8 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 	}
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
 
+	providerName := providerUtils.GetProviderName(schemas.OpenAI, config.CustomProviderConfig)
+
 	return &OpenAIProvider{
 		logger:               logger,
 		client:               client,
@@ -78,6 +81,7 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 		sendBackRawRequest:   config.SendBackRawRequest,
 		sendBackRawResponse:  config.SendBackRawResponse,
 		customProviderConfig: config.CustomProviderConfig,
+		isCommandCode:        providerUtils.IsCommandCodeProvider(providerName, config.NetworkConfig.BaseURL),
 		disableStore:         config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 		authHTTPClient:       providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
 		tokens:               tokencache.New[string](tokencache.Options{}),
@@ -277,6 +281,22 @@ func BearerAuthHeader(key schemas.Key) map[string]string {
 	headers := map[string]string{}
 	if key.Value.GetValue() != "" {
 		headers["Authorization"] = "Bearer " + key.Value.GetValue()
+	}
+	return headers
+}
+
+// inferenceAuthHeaders returns the auth header map for chat/responses inference
+// calls. For non-Command Code providers it delegates directly to BearerAuthHeader
+// with a single bool check and zero extra allocations. For Command Code providers
+// it also attaches the resolved CommandCode-Session-Id header so it wins over
+// any unvalidated static or x-bf-eh-* headers.
+func (provider *OpenAIProvider) inferenceAuthHeaders(ctx *schemas.BifrostContext, key schemas.Key) map[string]string {
+	headers := BearerAuthHeader(key)
+	if !provider.isCommandCode {
+		return headers
+	}
+	if session := providerUtils.ResolveCommandCodeSession(ctx); session != "" {
+		headers[providerUtils.CommandCodeSessionHeader] = session
 	}
 	return headers
 }
@@ -1051,7 +1071,7 @@ func (provider *OpenAIProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionRequest),
 		request,
-		BearerAuthHeader(key),
+		provider.inferenceAuthHeaders(ctx, key),
 		provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
@@ -1288,7 +1308,7 @@ func (provider *OpenAIProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		provider.streamingClient,
 		provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionStreamRequest),
 		request,
-		BearerAuthHeader(key),
+		provider.inferenceAuthHeaders(ctx, key),
 		provider.networkConfig.ExtraHeaders,
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
@@ -2062,7 +2082,7 @@ func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schem
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesRequest),
 		request,
-		BearerAuthHeader(key),
+		provider.inferenceAuthHeaders(ctx, key),
 		provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
@@ -2261,7 +2281,7 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		provider.streamingClient,
 		provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesStreamRequest),
 		request,
-		BearerAuthHeader(key),
+		provider.inferenceAuthHeaders(ctx, key),
 		provider.networkConfig.ExtraHeaders,
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),

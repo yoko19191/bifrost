@@ -34,6 +34,7 @@ type AnthropicProvider struct {
 	sendBackRawRequest   bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse  bool                          // Whether to include raw response in BifrostResponse
 	customProviderConfig *schemas.CustomProviderConfig // Custom provider config
+	isCommandCode        bool                          // Precomputed: whether this instance targets Command Code Provider API
 
 	authHTTPClient           *http.Client // Client for workload identity token exchanges, routed through proxy_config
 	workloadIdentityTokenURL string       // Token exchange endpoint under the base URL
@@ -115,6 +116,8 @@ func NewAnthropicProvider(config *schemas.ProviderConfig, logger schemas.Logger)
 	}
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
 
+	providerName := providerUtils.GetProviderName(schemas.Anthropic, config.CustomProviderConfig)
+
 	return &AnthropicProvider{
 		logger:               logger,
 		client:               client,
@@ -124,6 +127,7 @@ func NewAnthropicProvider(config *schemas.ProviderConfig, logger schemas.Logger)
 		sendBackRawRequest:   config.SendBackRawRequest,
 		sendBackRawResponse:  config.SendBackRawResponse,
 		customProviderConfig: config.CustomProviderConfig,
+		isCommandCode:        providerUtils.IsCommandCodeProvider(providerName, config.NetworkConfig.BaseURL),
 
 		authHTTPClient:           newWorkloadIdentityHTTPClient(config, logger),
 		workloadIdentityTokenURL: config.NetworkConfig.BaseURL + workloadIdentityTokenPath,
@@ -197,6 +201,18 @@ func (provider *AnthropicProvider) anthropicRequestHeaders(ctx *schemas.BifrostC
 		setKeyAuthHeaders(headers, key)
 	}
 	return headers
+}
+
+// setCommandCodeSessionHeader attaches the resolved CommandCode-Session-Id
+// header to inference calls targeting Command Code (/v1/messages). For all
+// other Anthropic providers it returns immediately with zero allocations.
+func (provider *AnthropicProvider) setCommandCodeSessionHeader(ctx *schemas.BifrostContext, headers map[string]string) {
+	if !provider.isCommandCode {
+		return
+	}
+	if session := providerUtils.ResolveCommandCodeSession(ctx); session != "" {
+		headers[providerUtils.CommandCodeSessionHeader] = session
+	}
 }
 
 // setKeyAuthHeaders writes a resolved key's credential into a headers map: a workload identity
@@ -616,6 +632,8 @@ func (provider *AnthropicProvider) ChatCompletion(ctx *schemas.BifrostContext, k
 	if keyErr := provider.resolveKey(ctx, &key); keyErr != nil {
 		return nil, keyErr
 	}
+	headers := provider.anthropicRequestHeaders(ctx, key)
+	provider.setCommandCodeSessionHeader(ctx, headers)
 	response, bifrostErr := HandleAnthropicChatCompletionRequest(
 		ctx,
 		provider.client,
@@ -628,7 +646,7 @@ func (provider *AnthropicProvider) ChatCompletion(ctx *schemas.BifrostContext, k
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		},
-		provider.anthropicRequestHeaders(ctx, key),
+		headers,
 		provider.networkConfig.ExtraHeaders,
 		nil,
 		provider.logger,
@@ -744,6 +762,7 @@ func (provider *AnthropicProvider) ChatCompletionStream(ctx *schemas.BifrostCont
 	if key.Value.GetValue() != "" && !IsClaudeCodeMaxMode(ctx) {
 		setKeyAuthHeaders(headers, key)
 	}
+	provider.setCommandCodeSessionHeader(ctx, headers)
 
 	// Use shared Anthropic streaming logic
 	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(
@@ -1481,6 +1500,8 @@ func (provider *AnthropicProvider) Responses(ctx *schemas.BifrostContext, key sc
 	if keyErr := provider.resolveKey(ctx, &key); keyErr != nil {
 		return nil, keyErr
 	}
+	headers := provider.anthropicRequestHeaders(ctx, key)
+	provider.setCommandCodeSessionHeader(ctx, headers)
 	response, bifrostErr := HandleAnthropicResponsesRequest(
 		ctx,
 		provider.client,
@@ -1493,7 +1514,7 @@ func (provider *AnthropicProvider) Responses(ctx *schemas.BifrostContext, key sc
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		},
-		provider.anthropicRequestHeaders(ctx, key),
+		headers,
 		provider.networkConfig.ExtraHeaders,
 		nil,
 		provider.logger,
@@ -1614,6 +1635,7 @@ func (provider *AnthropicProvider) ResponsesStream(ctx *schemas.BifrostContext, 
 	if key.Value.GetValue() != "" && !IsClaudeCodeMaxMode(ctx) {
 		setKeyAuthHeaders(headers, key)
 	}
+	provider.setCommandCodeSessionHeader(ctx, headers)
 
 	stream, bifrostErr := HandleAnthropicResponsesStream(
 		ctx,
