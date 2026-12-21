@@ -418,3 +418,16 @@ func TestScientificCatalogEntriesSplitOpenTargets(t *testing.T) {
 	require.NotNil(t, humanGenetics, "bio-tools-human-genetics must exist")
 	require.Equal(t, 60, humanGenetics.ToolExecutionTimeout)
 }
+
+func TestResolveBioToolsMuxURLAndTransport(t *testing.T) {
+	t.Setenv("BIFROST_BIO_TOOLS_URL", "")
+	t.Setenv("BIFROST_BIO_TOOLS_TRANSPORT", "")
+	require.Equal(t, DefaultBioToolsMuxURL, ResolveBioToolsMuxURL())
+	require.Equal(t, schemas.MCPConnectionTypeHTTP, ResolveBioToolsTransport())
+
+	t.Setenv("BIFROST_BIO_TOOLS_URL", " http://127.0.0.1:19999/ ")
+	require.Equal(t, "http://127.0.0.1:19999", ResolveBioToolsMuxURL())
+
+	t.Setenv("BIFROST_BIO_TOOLS_TRANSPORT", "STDIO")
+	require.Equal(t, schemas.MCPConnectionTypeSTDIO, ResolveBioToolsTransport())
+}

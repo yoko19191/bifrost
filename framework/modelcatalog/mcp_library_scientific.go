@@ -18,9 +18,32 @@ const (
 	// Can be overridden via the BIFROST_BIO_TOOLS_DIR environment variable.
 	DefaultBioToolsDir = "/Volumes/MacStore/project_tumbleweed-scientific/mcps/bio-tools"
 
+	// DefaultBioToolsMuxURL is the default local HTTP multiplexer base URL for bio-tools.
+	// Can be overridden via the BIFROST_BIO_TOOLS_URL environment variable.
+	DefaultBioToolsMuxURL = "http://127.0.0.1:18900"
+
 	// ScientificDiscoveryCategory is the category used for built-in scientific MCP servers.
 	ScientificDiscoveryCategory = "Scientific Discovery"
 )
+
+// ResolveBioToolsMuxURL returns the base URL of the single-process bio-tools HTTP multiplexer.
+func ResolveBioToolsMuxURL() string {
+	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("BIFROST_BIO_TOOLS_URL")), "/")
+	if baseURL == "" {
+		return DefaultBioToolsMuxURL
+	}
+	return baseURL
+}
+
+// ResolveBioToolsTransport returns the connection type used when seeding built-in bio-tools
+// catalog entries. Defaults to HTTP (direct to http_multiplexer.py) to avoid spawning 25
+// per-server Python stdio proxy processes; set BIFROST_BIO_TOOLS_TRANSPORT=stdio to opt into legacy stdio.
+func ResolveBioToolsTransport() schemas.MCPConnectionType {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_BIO_TOOLS_TRANSPORT")), string(schemas.MCPConnectionTypeSTDIO)) {
+		return schemas.MCPConnectionTypeSTDIO
+	}
+	return schemas.MCPConnectionTypeHTTP
+}
 
 // ResolveBioToolsPaths returns the python interpreter and run_server.py script paths for bio-tools.
 func ResolveBioToolsPaths() (pythonBin string, runnerScript string) {
@@ -503,6 +526,8 @@ func SeedBuiltinScientificMCPLibrary(ctx context.Context, store configstore.Conf
 		protectedSet[s] = true
 	}
 
+	transport := ResolveBioToolsTransport()
+	muxURL := ResolveBioToolsMuxURL()
 	pythonBin, runnerScript := ResolveBioToolsPaths()
 	now := time.Now()
 	count := 0
@@ -540,20 +565,24 @@ func SeedBuiltinScientificMCPLibrary(ctx context.Context, store configstore.Conf
 				Name:           def.Name,
 				Description:    def.Description,
 				Category:       ScientificDiscoveryCategory,
-				ConnectionType: schemas.MCPConnectionTypeSTDIO,
-				StdioConfig: &schemas.MCPStdioConfig{
+				ConnectionType: transport,
+				AuthType:       schemas.MCPAuthTypeNone,
+				DocsURL:        def.DocsURL,
+				Publisher:      "Tumbleweed Scientific",
+				Tags:           def.Tags,
+				Metadata:       metadata,
+				Source:         "remote",
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			if transport == schemas.MCPConnectionTypeSTDIO {
+				row.StdioConfig = &schemas.MCPStdioConfig{
 					Command: pythonBin,
 					Args:    []string{runnerScript, def.PackageName},
 					Envs:    envs,
-				},
-				AuthType:  schemas.MCPAuthTypeNone,
-				DocsURL:   def.DocsURL,
-				Publisher: "Tumbleweed Scientific",
-				Tags:      def.Tags,
-				Metadata:  metadata,
-				Source:    "remote",
-				CreatedAt: now,
-				UpdatedAt: now,
+				}
+			} else {
+				row.ConnectionURL = muxURL + "/" + def.PackageName
 			}
 			if err := store.UpsertMCPLibraryEntry(ctx, row, tx); err != nil {
 				return err
