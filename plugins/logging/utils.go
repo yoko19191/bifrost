@@ -808,6 +808,213 @@ func extractEmbeddingInput(request *schemas.BifrostRequest) []schemas.EmbeddingI
 	return request.EmbeddingRequest.Input
 }
 
+// maxLoggedInlineMediaBytes caps inline base64 media payloads (data URLs, audio, file blobs)
+// retained in logged chat/responses InputHistory. Payloads above this limit are replaced with
+// a compact size placeholder so multi-MB multimodal prompts do not stay pinned in pendingLogs,
+// the async write queue, and SQLite logs.db.
+const maxLoggedInlineMediaBytes = 64 * 1024
+
+func redactInlineDataURL(raw string) string {
+	if comma := strings.IndexByte(raw, ','); comma > 0 && comma < 128 {
+		return fmt.Sprintf("%s,<omitted %d bytes>", raw[:comma], len(raw)-comma-1)
+	}
+	return fmt.Sprintf("<omitted %d bytes>", len(raw))
+}
+
+func chatBlockHasLargeInlineMedia(block *schemas.ChatContentBlock) bool {
+	if block.ImageURLStruct != nil && len(block.ImageURLStruct.URL) > maxLoggedInlineMediaBytes && strings.HasPrefix(block.ImageURLStruct.URL, "data:") {
+		return true
+	}
+	if block.InputAudio != nil && len(block.InputAudio.Data) > maxLoggedInlineMediaBytes {
+		return true
+	}
+	if block.File != nil && block.File.FileData != nil && len(*block.File.FileData) > maxLoggedInlineMediaBytes {
+		return true
+	}
+	return false
+}
+
+// redactChatMediaData returns messages unchanged (zero allocations) when no content block
+// holds an inline base64 media payload exceeding maxLoggedInlineMediaBytes. Otherwise it
+// shallow-copies only the affected messages/blocks and replaces the oversized inline data
+// with a compact placeholder without mutating the live request.
+func redactChatMediaData(messages []schemas.ChatMessage) []schemas.ChatMessage {
+	needsRedact := false
+	for i := range messages {
+		content := messages[i].Content
+		if content == nil || len(content.ContentBlocks) == 0 {
+			continue
+		}
+		for j := range content.ContentBlocks {
+			if chatBlockHasLargeInlineMedia(&content.ContentBlocks[j]) {
+				needsRedact = true
+				break
+			}
+		}
+		if needsRedact {
+			break
+		}
+	}
+	if !needsRedact {
+		return messages
+	}
+
+	out := make([]schemas.ChatMessage, len(messages))
+	copy(out, messages)
+	for i := range out {
+		content := out[i].Content
+		if content == nil || len(content.ContentBlocks) == 0 {
+			continue
+		}
+		msgHasLarge := false
+		for j := range content.ContentBlocks {
+			if chatBlockHasLargeInlineMedia(&content.ContentBlocks[j]) {
+				msgHasLarge = true
+				break
+			}
+		}
+		if !msgHasLarge {
+			continue
+		}
+		blocks := make([]schemas.ChatContentBlock, len(content.ContentBlocks))
+		copy(blocks, content.ContentBlocks)
+		for j := range blocks {
+			b := &blocks[j]
+			if b.ImageURLStruct != nil && len(b.ImageURLStruct.URL) > maxLoggedInlineMediaBytes && strings.HasPrefix(b.ImageURLStruct.URL, "data:") {
+				img := *b.ImageURLStruct
+				img.URL = redactInlineDataURL(img.URL)
+				b.ImageURLStruct = &img
+			}
+			if b.InputAudio != nil && len(b.InputAudio.Data) > maxLoggedInlineMediaBytes {
+				audio := *b.InputAudio
+				audio.Data = fmt.Sprintf("<omitted %d bytes>", len(audio.Data))
+				b.InputAudio = &audio
+			}
+			if b.File != nil && b.File.FileData != nil && len(*b.File.FileData) > maxLoggedInlineMediaBytes {
+				file := *b.File
+				omitted := redactInlineDataURL(*file.FileData)
+				file.FileData = &omitted
+				b.File = &file
+			}
+		}
+		contentCopy := *content
+		contentCopy.ContentBlocks = blocks
+		out[i].Content = &contentCopy
+	}
+	return out
+}
+
+func responsesBlockHasLargeInlineMedia(block *schemas.ResponsesMessageContentBlock) bool {
+	if block.ResponsesInputMessageContentBlockImage != nil &&
+		block.ResponsesInputMessageContentBlockImage.ImageURL != nil &&
+		len(*block.ResponsesInputMessageContentBlockImage.ImageURL) > maxLoggedInlineMediaBytes &&
+		strings.HasPrefix(*block.ResponsesInputMessageContentBlockImage.ImageURL, "data:") {
+		return true
+	}
+	if block.ResponsesInputMessageContentBlockFile != nil &&
+		block.ResponsesInputMessageContentBlockFile.FileData != nil &&
+		len(*block.ResponsesInputMessageContentBlockFile.FileData) > maxLoggedInlineMediaBytes {
+		return true
+	}
+	if block.Audio != nil && len(block.Audio.Data) > maxLoggedInlineMediaBytes {
+		return true
+	}
+	return false
+}
+
+func redactResponsesBlocks(blocks []schemas.ResponsesMessageContentBlock) ([]schemas.ResponsesMessageContentBlock, bool) {
+	hasLarge := false
+	for i := range blocks {
+		if responsesBlockHasLargeInlineMedia(&blocks[i]) {
+			hasLarge = true
+			break
+		}
+	}
+	if !hasLarge {
+		return blocks, false
+	}
+	out := make([]schemas.ResponsesMessageContentBlock, len(blocks))
+	copy(out, blocks)
+	for i := range out {
+		b := &out[i]
+		if b.ResponsesInputMessageContentBlockImage != nil &&
+			b.ResponsesInputMessageContentBlockImage.ImageURL != nil &&
+			len(*b.ResponsesInputMessageContentBlockImage.ImageURL) > maxLoggedInlineMediaBytes &&
+			strings.HasPrefix(*b.ResponsesInputMessageContentBlockImage.ImageURL, "data:") {
+			img := *b.ResponsesInputMessageContentBlockImage
+			omitted := redactInlineDataURL(*img.ImageURL)
+			img.ImageURL = &omitted
+			b.ResponsesInputMessageContentBlockImage = &img
+		}
+		if b.ResponsesInputMessageContentBlockFile != nil &&
+			b.ResponsesInputMessageContentBlockFile.FileData != nil &&
+			len(*b.ResponsesInputMessageContentBlockFile.FileData) > maxLoggedInlineMediaBytes {
+			file := *b.ResponsesInputMessageContentBlockFile
+			omitted := redactInlineDataURL(*file.FileData)
+			file.FileData = &omitted
+			b.ResponsesInputMessageContentBlockFile = &file
+		}
+		if b.Audio != nil && len(b.Audio.Data) > maxLoggedInlineMediaBytes {
+			audio := *b.Audio
+			audio.Data = fmt.Sprintf("<omitted %d bytes>", len(audio.Data))
+			b.Audio = &audio
+		}
+	}
+	return out, true
+}
+
+// redactResponsesMediaData mirrors redactChatMediaData for OpenAI Responses inputs and
+// function_call_output blocks with zero allocations when no oversized inline media exists.
+func redactResponsesMediaData(messages []schemas.ResponsesMessage) []schemas.ResponsesMessage {
+	needsRedact := false
+	for i := range messages {
+		if messages[i].Content != nil {
+			for j := range messages[i].Content.ContentBlocks {
+				if responsesBlockHasLargeInlineMedia(&messages[i].Content.ContentBlocks[j]) {
+					needsRedact = true
+					break
+				}
+			}
+		}
+		if !needsRedact && messages[i].ResponsesToolMessage != nil && messages[i].ResponsesToolMessage.Output != nil {
+			for j := range messages[i].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks {
+				if responsesBlockHasLargeInlineMedia(&messages[i].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[j]) {
+					needsRedact = true
+					break
+				}
+			}
+		}
+		if needsRedact {
+			break
+		}
+	}
+	if !needsRedact {
+		return messages
+	}
+
+	out := make([]schemas.ResponsesMessage, len(messages))
+	copy(out, messages)
+	for i := range out {
+		if out[i].Content != nil && len(out[i].Content.ContentBlocks) > 0 {
+			if blocks, changed := redactResponsesBlocks(out[i].Content.ContentBlocks); changed {
+				contentCopy := *out[i].Content
+				contentCopy.ContentBlocks = blocks
+				out[i].Content = &contentCopy
+			}
+		}
+		if out[i].ResponsesToolMessage != nil && out[i].ResponsesToolMessage.Output != nil && len(out[i].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) > 0 {
+			if blocks, changed := redactResponsesBlocks(out[i].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks); changed {
+				toolCopy := *out[i].ResponsesToolMessage
+				outputCopy := *toolCopy.Output
+				outputCopy.ResponsesFunctionToolCallOutputBlocks = blocks
+				toolCopy.Output = &outputCopy
+				out[i].ResponsesToolMessage = &toolCopy
+			}
+		}
+	}
+	return out
+}
+
 // redactEmbeddingMediaData returns a copy of items with inline Data fields stripped from
 // all media parts. Only called when the total data size exceeds the large-payload
 // threshold. URL-based parts and per-item params are preserved.

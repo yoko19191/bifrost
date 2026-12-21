@@ -707,15 +707,24 @@ func (p *Provider) ChatCompletionStream(
 		return nil, p.toBifrostError(ctx, 0, err, jsonBody, nil, latency)
 	}
 
+	// Drop the serialized request body before launching the streaming goroutine
+	// unless raw request echo is enabled; otherwise multi-MB multimodal prompts
+	// stay pinned on the heap for the entire stream lifetime.
+	var streamRawRequest []byte
+	if sendBackRawRequest {
+		streamRawRequest = jsonBody
+	}
+	jsonBody = nil
+
 	responseChan := make(chan *schemas.BifrostStreamChunk, schemas.DefaultStreamBufferSize)
 
 	go func() {
 		defer providerUtils.EnsureStreamFinalizerCalled(ctx, postHookSpanFinalizer)
 		defer func() {
 			if ctx.Err() == context.Canceled {
-				providerUtils.HandleStreamCancellation(ctx, postHookRunner, responseChan, p.logger, postHookSpanFinalizer, jsonBody)
+				providerUtils.HandleStreamCancellation(ctx, postHookRunner, responseChan, p.logger, postHookSpanFinalizer, streamRawRequest)
 			} else if ctx.Err() == context.DeadlineExceeded {
-				providerUtils.HandleStreamTimeout(ctx, postHookRunner, responseChan, p.logger, postHookSpanFinalizer, jsonBody)
+				providerUtils.HandleStreamTimeout(ctx, postHookRunner, responseChan, p.logger, postHookSpanFinalizer, streamRawRequest)
 			}
 			schemas.ReleaseChatToResponsesStreamState(responsesStreamState)
 			providerUtils.CloseStream(ctx, responseChan)
@@ -765,7 +774,7 @@ func (p *Provider) ChatCompletionStream(
 				var bErr schemas.BifrostError
 				if uErr := sonic.UnmarshalString(jsonData, &bErr); uErr == nil && bErr.Error != nil && bErr.Error.Message != "" {
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, &bErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, p.logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, &bErr, streamRawRequest, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, p.logger, postHookSpanFinalizer)
 					return
 				}
 			}
@@ -805,7 +814,7 @@ func (p *Provider) ChatCompletionStream(
 							bErr.Error.Message = *ev.Message
 						}
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, p.logger, postHookSpanFinalizer)
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bErr, streamRawRequest, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, p.logger, postHookSpanFinalizer)
 						return
 					}
 					ev.ExtraFields.ChunkIndex = ev.SequenceNumber
@@ -875,7 +884,7 @@ func (p *Provider) ChatCompletionStream(
 					pendingFinalEvent.Response.Usage = usage.ToResponsesResponseUsage()
 				}
 				if sendBackRawRequest {
-					providerUtils.ParseAndSetRawRequest(&pendingFinalEvent.ExtraFields, jsonBody)
+					providerUtils.ParseAndSetRawRequest(&pendingFinalEvent.ExtraFields, streamRawRequest)
 				}
 				pendingFinalEvent.ExtraFields.Latency = time.Since(startTime).Milliseconds()
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -890,7 +899,7 @@ func (p *Provider) ChatCompletionStream(
 		}
 		finalResp := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finalFinishReason, chunkIndex, modelName, created)
 		if sendBackRawRequest {
-			providerUtils.ParseAndSetRawRequest(&finalResp.ExtraFields, jsonBody)
+			providerUtils.ParseAndSetRawRequest(&finalResp.ExtraFields, streamRawRequest)
 		}
 		finalResp.ExtraFields.Latency = time.Since(startTime).Milliseconds()
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)

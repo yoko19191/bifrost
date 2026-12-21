@@ -26,6 +26,11 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 )
 
+// startupBackgroundSyncDelay defers non-blocking catalog URL refreshes when the
+// database is already populated so server bootstrap does not contend on SQLite's
+// single-writer lock during startup. Overridden in tests.
+var startupBackgroundSyncDelay = 15 * time.Second
+
 type ModelCatalog struct {
 	configStore            configstore.ConfigStore
 	distributedLockManager *configstore.DistributedLockManager
@@ -154,6 +159,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	if configStore != nil {
 		var wg sync.WaitGroup
 		var pricingErr, paramsErr error
+		var deferPricingSync, deferParamsSync, deferMCPLibrarySync bool
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -162,19 +168,8 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				return
 			}
 			if mc.hasPricingData() {
-				logger.Info("existing pricing data found in database, syncing from URL in background")
-				mc.wg.Add(1)
-				go func() {
-					defer mc.wg.Done()
-					if err := mc.withDistributedLock(mc.syncCtx, "model_catalog_pricing_startup_sync", 10, func() error {
-						_, err := mc.runPricingSync(mc.syncCtx)
-						return err
-					}); err != nil {
-						logger.Warn("background startup pricing sync failed: %v", err)
-					} else {
-						logger.Info("background startup pricing sync completed successfully")
-					}
-				}()
+				logger.Info("existing pricing data found in database, deferring background URL sync")
+				deferPricingSync = true
 			} else {
 				if err := mc.withDistributedLock(ctx, "model_catalog_pricing_startup_sync", 10, func() error {
 					_, err := mc.runPricingSync(ctx)
@@ -192,16 +187,8 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				return
 			}
 			if n > 0 {
-				logger.Info("existing model parameters found in database (%d records), syncing from URL in background", n)
-				mc.wg.Add(1)
-				go func() {
-					defer mc.wg.Done()
-					if _, err := mc.runParamsSync(mc.syncCtx); err != nil {
-						logger.Warn("background startup model parameters sync failed: %v", err)
-					} else {
-						logger.Info("background startup model parameters sync completed successfully")
-					}
-				}()
+				logger.Info("existing model parameters found in database (%d records), deferring background URL sync", n)
+				deferParamsSync = true
 			} else {
 				if _, err := mc.runParamsSync(ctx); err != nil {
 					paramsErr = fmt.Errorf("failed to sync model parameters data: %w", err)
@@ -238,20 +225,8 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 			// DB stays served, and a force-sync from the UI still works.
 			logger.Info("MCP library sync is disabled (mcp_library_sync_interval=0), skipping startup sync")
 		case hasMCPLibraryData:
-			logger.Info("existing MCP library data found in database, syncing from URL in background")
-			mc.wg.Add(1)
-			go func() {
-				defer mc.wg.Done()
-				if err := mc.withDistributedLock(mc.syncCtx, "model_catalog_mcp_library_startup_sync", 10, func() error {
-					return mc.syncMCPLibrary(mc.syncCtx)
-				}); err != nil {
-					mc.logger.Warn("background startup MCP library sync failed: %v", err)
-				} else {
-					mc.syncMu.Lock()
-					mc.lastMCPLibrarySyncedAt = time.Now()
-					mc.syncMu.Unlock()
-				}
-			}()
+			logger.Info("existing MCP library data found in database, deferring background URL sync")
+			deferMCPLibrarySync = true
 		default:
 			// Empty DB: attempt a blocking sync so the library page is populated
 			// immediately after boot. Unlike pricing, a failure here is non-fatal
@@ -265,6 +240,62 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				mc.lastMCPLibrarySyncedAt = time.Now()
 				mc.syncMu.Unlock()
 			}
+		}
+
+		// Run deferred background startup refreshes after server bootstrap settles,
+		// sequentially in a single goroutine, so SQLite's single-writer lock is not
+		// starved during boot and startup peak memory stays bounded.
+		if deferPricingSync || deferParamsSync || deferMCPLibrarySync {
+			mc.wg.Add(1)
+			go func() {
+				defer mc.wg.Done()
+				if startupBackgroundSyncDelay > 0 {
+					timer := time.NewTimer(startupBackgroundSyncDelay)
+					select {
+					case <-mc.syncCtx.Done():
+						timer.Stop()
+						return
+					case <-mc.done:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+				if deferPricingSync {
+					if err := mc.withDistributedLock(mc.syncCtx, "model_catalog_pricing_startup_sync", 10, func() error {
+						_, err := mc.runPricingSync(mc.syncCtx)
+						return err
+					}); err != nil {
+						logger.Warn("background startup pricing sync failed: %v", err)
+					} else {
+						logger.Info("background startup pricing sync completed successfully")
+					}
+				}
+				if mc.syncCtx.Err() != nil {
+					return
+				}
+				if deferParamsSync {
+					if _, err := mc.runParamsSync(mc.syncCtx); err != nil {
+						logger.Warn("background startup model parameters sync failed: %v", err)
+					} else {
+						logger.Info("background startup model parameters sync completed successfully")
+					}
+				}
+				if mc.syncCtx.Err() != nil {
+					return
+				}
+				if deferMCPLibrarySync {
+					if err := mc.withDistributedLock(mc.syncCtx, "model_catalog_mcp_library_startup_sync", 10, func() error {
+						return mc.syncMCPLibrary(mc.syncCtx)
+					}); err != nil {
+						mc.logger.Warn("background startup MCP library sync failed: %v", err)
+					} else {
+						mc.syncMu.Lock()
+						mc.lastMCPLibrarySyncedAt = time.Now()
+						mc.syncMu.Unlock()
+					}
+				}
+			}()
 		}
 	} else {
 		if err := mc.datasheet.LoadFromURLIntoMemory(ctx); err != nil {

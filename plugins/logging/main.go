@@ -3974,8 +3974,8 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 // passthrough body, so both rows record the same fields. ctx may be nil (no threshold).
 func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, initialData *InitialLogData) {
 	inputHistory, responsesInputHistory := p.extractInputHistory(req)
-	initialData.InputHistory = inputHistory
-	initialData.ResponsesInputHistory = responsesInputHistory
+	initialData.InputHistory = redactChatMediaData(inputHistory)
+	initialData.ResponsesInputHistory = redactResponsesMediaData(responsesInputHistory)
 
 	switch req.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest,

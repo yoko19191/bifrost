@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -56,4 +57,103 @@ func TestExtractInputHistoryDecisionInput(t *testing.T) {
 	assert.Equal(t, "[input_audio]", *blocks[2].Text)
 	assert.Equal(t, `{"camera":"r-cam"}`, *blocks[3].Text, "a structured text part is logged as JSON")
 	assert.Equal(t, "data:image/png;base64,iVBORw0KGgpDQU0=", blocks[4].ImageURLStruct.URL, "an image sent by reference is logged as an image")
+}
+
+func TestRedactChatMediaData(t *testing.T) {
+	t.Run("no large media returns original slice unchanged", func(t *testing.T) {
+		msgs := []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}},
+			{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{
+					ContentBlocks: []schemas.ChatContentBlock{
+						{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/big.png"}},
+						{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,AAAA"}},
+					},
+				},
+			},
+		}
+		got := redactChatMediaData(msgs)
+		require.Equal(t, &msgs[0], &got[0], "common path must return original backing slice with zero copies")
+	})
+
+	t.Run("redacts large inline data URLs without mutating original request", func(t *testing.T) {
+		largeBase64 := "data:image/png;base64," + strings.Repeat("A", maxLoggedInlineMediaBytes+100)
+		msgs := []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("keep text")}},
+			{
+				Role: schemas.ChatMessageRoleTool,
+				Content: &schemas.ChatMessageContent{
+					ContentBlocks: []schemas.ChatContentBlock{
+						{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("caption")},
+						{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: largeBase64}},
+					},
+				},
+			},
+		}
+		got := redactChatMediaData(msgs)
+		require.Len(t, got, 2)
+		assert.Equal(t, "keep text", *got[0].Content.ContentStr)
+		assert.Equal(t, "caption", *got[1].Content.ContentBlocks[0].Text)
+		assert.Contains(t, got[1].Content.ContentBlocks[1].ImageURLStruct.URL, "data:image/png;base64,<omitted ")
+		// Original request slice remains intact for upstream provider transmission.
+		assert.Equal(t, largeBase64, msgs[1].Content.ContentBlocks[1].ImageURLStruct.URL)
+	})
+}
+
+func TestRedactResponsesMediaData(t *testing.T) {
+	largeBase64 := "data:image/jpeg;base64," + strings.Repeat("B", maxLoggedInlineMediaBytes+50)
+	msgs := []schemas.ResponsesMessage{
+		{
+			Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{
+						Type: schemas.ResponsesInputMessageContentBlockTypeImage,
+						ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{
+							ImageURL: &largeBase64,
+						},
+					},
+				},
+			},
+		},
+	}
+	got := redactResponsesMediaData(msgs)
+	require.Len(t, got, 1)
+	assert.Contains(t, *got[0].Content.ContentBlocks[0].ResponsesInputMessageContentBlockImage.ImageURL, "data:image/jpeg;base64,<omitted ")
+	assert.Equal(t, largeBase64, *msgs[0].Content.ContentBlocks[0].ResponsesInputMessageContentBlockImage.ImageURL)
+}
+
+func BenchmarkRedactChatMediaData_TextOnly(b *testing.B) {
+	msgs := make([]schemas.ChatMessage, 40)
+	for i := range msgs {
+		text := "plain conversation turn content"
+		msgs[i] = schemas.ChatMessage{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &text},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = redactChatMediaData(msgs)
+	}
+}
+
+func BenchmarkRedactChatMediaData_LargeImages(b *testing.B) {
+	largeBase64 := "data:image/png;base64," + strings.Repeat("A", 512*1024)
+	msgs := []schemas.ChatMessage{
+		{
+			Role: schemas.ChatMessageRoleTool,
+			Content: &schemas.ChatMessageContent{
+				ContentBlocks: []schemas.ChatContentBlock{
+					{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: largeBase64}},
+				},
+			},
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = redactChatMediaData(msgs)
+	}
 }
