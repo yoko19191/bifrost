@@ -244,10 +244,10 @@ func TestAgentGatewayAuthenticateHeaderPrecedence(t *testing.T) {
 	keys := func(id, value string) *tables.TableVirtualKey {
 		return &tables.TableVirtualKey{ID: id, Value: *schemas.NewSecretVar(value), IsActive: &active}
 	}
-	one, two, three, four, five := keys("vk-1", "sk-bf-one"), keys("vk-2", "sk-bf-two"), keys("vk-3", "sk-bf-three"), keys("vk-4", "sk-bf-four"), keys("vk-5", "sk-bf-five")
+	one, two, three, four, five, six := keys("vk-1", "sk-bf-one"), keys("vk-2", "sk-bf-two"), keys("vk-3", "sk-bf-three"), keys("vk-4", "sk-bf-four"), keys("vk-5", "sk-bf-five"), keys("vk-6", "sk-bf-six")
 	store := &agentAuthStore{
-		byID:    map[string]*tables.TableVirtualKey{"vk-1": one, "vk-2": two, "vk-3": three, "vk-4": four, "vk-5": five},
-		byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": one, "sk-bf-two": two, "sk-bf-three": three, "sk-bf-four": four, "sk-bf-five": five},
+		byID:    map[string]*tables.TableVirtualKey{"vk-1": one, "vk-2": two, "vk-3": three, "vk-4": four, "vk-5": five, "vk-6": six},
+		byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": one, "sk-bf-two": two, "sk-bf-three": three, "sk-bf-four": four, "sk-bf-five": five, "sk-bf-six": six},
 	}
 	middleware := newAgentAuthMiddleware(true, store)
 
@@ -262,6 +262,8 @@ func TestAgentGatewayAuthenticateHeaderPrecedence(t *testing.T) {
 		{"x-api-key only", map[string]string{"x-api-key": "sk-bf-three"}, "sk-bf-three", lib.VirtualKeyHeaderSourceXAPIKey},
 		{"x-goog-api-key only", map[string]string{"x-goog-api-key": "sk-bf-four"}, "sk-bf-four", lib.VirtualKeyHeaderSourceXGoogAPIKey},
 		{"api-key only", map[string]string{"api-key": "sk-bf-five"}, "sk-bf-five", lib.VirtualKeyHeaderSourceAPIKey},
+		{"xi-api-key only", map[string]string{"xi-api-key": "sk-bf-six"}, "sk-bf-six", lib.VirtualKeyHeaderSourceXiAPIKey},
+		{"api-key beats xi-api-key", map[string]string{"api-key": "sk-bf-five", "xi-api-key": "sk-bf-six"}, "sk-bf-five", lib.VirtualKeyHeaderSourceAPIKey},
 		{"canonical beats bearer", map[string]string{"x-bf-vk": "sk-bf-one", "Authorization": "Bearer sk-bf-two"}, "sk-bf-one", lib.VirtualKeyHeaderSourceXBfVK},
 		{"bearer beats x-api-key", map[string]string{"Authorization": "Bearer sk-bf-two", "x-api-key": "sk-bf-three"}, "sk-bf-two", lib.VirtualKeyHeaderSourceAuthorization},
 		{"x-api-key beats x-goog-api-key", map[string]string{"x-api-key": "sk-bf-three", "x-goog-api-key": "sk-bf-four"}, "sk-bf-three", lib.VirtualKeyHeaderSourceXAPIKey},
@@ -300,6 +302,7 @@ func TestAgentGatewayCapturesOnlyAcceptedForwardableCredentials(t *testing.T) {
 		{"x-api-key alias", "x-api-key", "sk-bf-one"},
 		{"x-goog-api-key alias", "x-goog-api-key", "sk-bf-one"},
 		{"api-key alias", "api-key", "sk-bf-one"},
+		{"xi-api-key alias", "xi-api-key", "sk-bf-one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &fasthttp.RequestCtx{}
@@ -381,6 +384,68 @@ func TestAgentGatewayInspectRouteUsesAdminMiddlewareAndNormalizesSecurity(t *tes
 		{Name: "apiKey", Type: "apiKey", Location: "header", Header: "x-api-key"},
 		{Name: "bearer", Type: "http", Scheme: "bearer", BearerFormat: "JWT"},
 	}, response.SecuritySchemes)
+}
+
+// TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials checks that
+// only the route naming a saved agent swaps masked placeholders for the stored
+// credentials, so the nameless route used before an agent exists never does.
+func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.T) {
+	card := &a2a.AgentCard{Name: "saved-fixture", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://agent.example/rpc", a2a.TransportProtocolJSONRPC)}}
+	cardHandler := a2asrv.NewStaticAgentCardHandler(card)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "stored-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		cardHandler.ServeHTTP(w, r)
+	}))
+	defer upstream.Close()
+	cardURL := upstream.URL + a2asrv.WellKnownAgentCardPath
+	store := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{"saved": {
+		Name:          "saved",
+		AgentCardURL:  cardURL,
+		DiscoveryAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("stored-key")}},
+	}}}
+	manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	defer manager.Close()
+	h := NewAgentGatewayHandler(manager, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, nil)
+	r := router.New()
+	h.RegisterManagementRoutes(r)
+	server := &fasthttp.Server{Handler: r.Handler}
+	listener := fasthttputil.NewInmemoryListener()
+	go server.Serve(listener) //nolint:errcheck
+	defer listener.Close()
+	defer server.Shutdown()
+	client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return listener.Dial() }}
+	body := `{"agent_card_url":` + strconv.Quote(cardURL) + `,"discovery_auth":{"type":"headers","headers":{"X-Api-Key":{"value":"<REDACTED>"}}}}`
+	inspect := func(path string) *fasthttp.Response {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		resp := &fasthttp.Response{}
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://test.local" + path)
+		req.SetBodyString(body)
+		require.NoError(t, client.Do(req, resp))
+		return resp
+	}
+
+	resp := inspect("/api/agents/saved/inspect")
+	require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), string(resp.Body()))
+	var response agent.InspectResponse
+	require.NoError(t, json.Unmarshal(resp.Body(), &response))
+	require.Equal(t, "saved-fixture", response.Name)
+
+	resp = inspect("/api/agents/inspect")
+	require.Equal(t, fasthttp.StatusBadRequest, resp.StatusCode(), "the nameless route sends the placeholder as submitted: %s", resp.Body())
+
+	resp = inspect("/api/agents/missing/inspect")
+	require.Equal(t, fasthttp.StatusNotFound, resp.StatusCode(), string(resp.Body()))
+
+	store.getErr = errors.New("database unavailable")
+	resp = inspect("/api/agents/saved/inspect")
+	require.Equal(t, fasthttp.StatusInternalServerError, resp.StatusCode(), string(resp.Body()))
+	require.NotContains(t, string(resp.Body()), "database unavailable", "store errors are not sent to the client")
 }
 
 func TestAgentGatewayManagementErrorMapsNotFoundSentinels(t *testing.T) {

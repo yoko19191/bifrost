@@ -21,7 +21,7 @@ package logstore
 // asserted here: multi-value team_ids array *filtering* (postgres-only; the
 // other backends match the scalar column), FTS-vs-LIKE content search
 // semantics (the fixture term matches under all three), and inc_number
-// (Postgres-assigned; NULL elsewhere - excluded from projections).
+// (assigned by each database its own way, excluded from projections).
 //
 // Postgres (5432) and ClickHouse (native 9001) must be reachable via
 // framework/docker-compose.yml; the suite skips otherwise. SQLite uses a temp
@@ -121,6 +121,7 @@ type parityLogSpec struct {
 	sessionID                  *string
 	metadata                   *string
 	cacheMetadata              string
+	safeguards                 *string
 	content                    string
 	parentID                   *string
 	nodeID                     *string
@@ -177,6 +178,7 @@ func (s parityLogSpec) toLog(base time.Time) *Log {
 		SessionID:             s.sessionID,
 		Metadata:              s.metadata,
 		CacheDebug:            s.cacheMetadata,
+		Safeguards:            s.safeguards,
 		ContentSummary:        s.content,
 		ParentRequestID:       s.parentID,
 		ClusterNodeID:         s.nodeID,
@@ -247,6 +249,14 @@ func paritySpecs() []parityLogSpec {
 		{id: "p13", offsetSec: 13, object: "chat.completion", provider: "openai", model: "gpt-4o-mini", status: "success",
 			teamID: strPtrP("t4"), customerID: strPtrP("c3"), buID: strPtrP("b3"), userID: strPtrP("u6"),
 			cost: f64PtrP(0.1), latency: f64PtrP(35), tokens: [3]int{5, 5, 10}},
+		// A safeguard classifier call: no session id, hangs off p1, so session-1's rollup must include it on every backend.
+		{id: "p1-review", offsetSec: 99, object: "chat.completion", provider: "anthropic", model: "claude-haiku-5-5", status: "success",
+			cost: f64PtrP(0.125), latency: f64PtrP(40), tokens: [3]int{30, 9, 39}, stopReason: strPtrP("stop"),
+			content: "classifier", parentID: strPtrP("p1"), safeguards: strPtrP(`{"stage":1}`)},
+		// A reviewed turn whose tool-use ID is "stage": the classifier filter must skip it on every backend.
+		{id: "p1-reviewed", offsetSec: 98, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
+			cost: f64PtrP(0.01), latency: f64PtrP(30), tokens: [3]int{10, 5, 15}, stopReason: strPtrP("tool_use"),
+			content: "reviewed", safeguards: strPtrP(`{"requested":true,"outcome":"flagged","tool_uses":{"stage":"flagged"}}`)},
 	}
 }
 
@@ -435,8 +445,8 @@ func runOnAll(t *testing.T, stores map[string]LogStore, op func(context.Context,
 }
 
 // searchProjection reduces a SearchResult to the fields all backends must
-// agree on, dropping backend-managed noise (inc_number is Postgres-assigned
-// and NULL elsewhere by design).
+// agree on, dropping backend-managed noise (inc_number is assigned by each
+// database its own way by design).
 func searchProjection(r *SearchResult) any {
 	logs := make([]map[string]any, 0, len(r.Logs))
 	for _, l := range r.Logs {
@@ -463,6 +473,8 @@ func logProjection(l *Log) map[string]any {
 		"complexity_tier": l.ComplexityTier, "complexity_mechanism": l.ComplexityMechanism,
 		"complexity_score": l.ComplexityScore, "session_id": l.SessionID,
 		"content_summary": l.ContentSummary,
+		"child_count":     l.ChildCount, "children_cost": l.ChildrenCost,
+		"session_child_count": l.SessionChildCount, "session_total_cost": l.SessionTotalCost, "session_total_tokens": l.SessionTotalTokens,
 	}
 }
 
@@ -593,6 +605,7 @@ func TestLogStoreParity(t *testing.T) {
 		"session":               {SessionID: "session-1"},
 		"roots_only":            {RootsOnly: true},
 		"group_sessions":        {RootsOnly: true, GroupSessions: true},
+		"safeguard_classifier":  {SafeguardClassifierOnly: true},
 		"objects":               {Objects: []string{"embedding"}},
 		"aliases":               {Aliases: []string{"a1"}},
 		"selected_keys":         {SelectedKeyIDs: []string{"sk1"}},
@@ -1023,9 +1036,15 @@ func TestLogStoreParity(t *testing.T) {
 	})
 
 	t.Run("NodeUsage", func(t *testing.T) {
-		// inc_number is Postgres-assigned and NULL elsewhere, so the cursor's
+		// inc_number is assigned by the database (a sequence on Postgres, a
+		// snowflake on ClickHouse, nothing on SQLite), so the cursor's
 		// IncNumber field is excluded; everything the budget reconciler
-		// consumes must match.
+		// consumes must match. ClickHouse holds back rows numbered within the
+		// late window and clock skew, and these rows were just written, so
+		// both are zero here.
+		oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+		ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
+		t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
 		project := func(a *NodeUsageAggregate) any {
 			return map[string]any{
 				"budget_costs": a.BudgetCosts, "rl_requests": a.RateLimitRequests,

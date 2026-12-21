@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -537,9 +540,19 @@ func TestExecuteTool_NonIdempotentTool_DoesNotRetryTransientOrDeadSession(t *tes
 		var calls atomic.Int32
 		var dropNext atomic.Bool
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Mcp-Method") == "tools/call" || r.Method == http.MethodPost {
-				// Only count actual tools/call POSTs after initialize by checking body or toggling after handshake
-				if dropNext.Load() {
+			if dropNext.Load() && r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				isToolsCall := r.Header.Get("Mcp-Method") == "tools/call"
+				if !isToolsCall {
+					var rpc struct {
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(body, &rpc) == nil && rpc.Method == "tools/call" {
+						isToolsCall = true
+					}
+				}
+				if isToolsCall {
 					calls.Add(1)
 					if hj, ok := w.(http.Hijacker); ok {
 						conn, _, err := hj.Hijack()

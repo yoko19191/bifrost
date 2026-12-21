@@ -163,7 +163,7 @@ func applyInjectedToolsChat(r *schemas.BifrostChatRequest, set *injectedToolSet)
 			continue
 		}
 		// A client tool with an injected tool's name is replaced by it.
-		if (tool.Function != nil && set.duplicates(tool.Function.Name)) || set.duplicates(tool.Name) {
+		if (tool.Function != nil && set.duplicates(tool.Function.Name)) || (tool.Custom != nil && set.duplicates(tool.Custom.Name)) || set.duplicates(tool.Name) {
 			continue
 		}
 		tools = append(tools, tool)
@@ -172,6 +172,9 @@ func applyInjectedToolsChat(r *schemas.BifrostChatRequest, set *injectedToolSet)
 	for _, tool := range tools {
 		if tool.Function != nil {
 			delete(replaced, tool.Function.Name)
+		}
+		if tool.Custom != nil && tool.Custom.Name != "" {
+			delete(replaced, tool.Custom.Name)
 		}
 		if tool.Name != "" {
 			delete(replaced, tool.Name)
@@ -733,6 +736,9 @@ func prependChatText(resp *schemas.BifrostChatResponse, prior []string) {
 // tools on a provider with no tool search of its own (baseProvider and model are this
 // attempt's).
 func (bifrost *Bifrost) injectedToolsForAttempt(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string) *injectedToolSet {
+	if req.SafeguardStage() != 0 {
+		return nil
+	}
 	var set *injectedToolSet
 	if bifrost.MCPManager != nil {
 		set = resolveInjectedTools(ctx, bifrost.MCPManager, config, req.RequestType, bifrost.logger)

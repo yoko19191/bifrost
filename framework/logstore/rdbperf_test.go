@@ -312,9 +312,11 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		},
 	}
 	for _, entry := range entries {
+		picked := entry.IncNumber
 		if err := store.Create(ctx, entry); err != nil {
 			t.Fatalf("Create(%s) error = %v", entry.ID, err)
 		}
+		setTestIncNumber(t, store, entry.ID, picked)
 	}
 
 	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base})
@@ -361,6 +363,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 	if err := store.Create(ctx, lateEntry); err != nil {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
+	setTestIncNumber(t, store, lateEntry.ID, &inc3)
 
 	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
 	if err != nil {
@@ -751,5 +754,71 @@ func TestSearchLogsSortsMissingCostAndLatencyLast(t *testing.T) {
 				require.Equal(t, []string{"cheap-fast", "dear-slow", "failed"}, order(sortBy, "asc"), sortBy+" asc")
 			}
 		})
+	}
+}
+
+func TestLogListsPreserveStopReasons(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	sessionID := "stop-reason-session"
+	reasons := []*string{schemas.Ptr("stop"), schemas.Ptr("length"), schemas.Ptr("content_filter"), schemas.Ptr("tool_calls"), schemas.Ptr("provider_specific"), schemas.Ptr(""), nil}
+	want := make(map[string]*string, len(reasons))
+	for i, reason := range reasons {
+		id := "stop-reason-" + string(rune('a'+i))
+		want[id] = reason
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: id, Timestamp: time.Now().UTC(), Object: "chat_completion", Provider: "openai",
+			Model: "gpt-4", Status: "success", ParentRequestID: &sessionID, StopReason: reason,
+		}))
+	}
+	check := func(t *testing.T, logs []Log) {
+		t.Helper()
+		require.Len(t, logs, len(want))
+		for _, log := range logs {
+			require.Contains(t, want, log.ID)
+			assert.Equal(t, want[log.ID], log.StopReason, "stop reason for %s", log.ID)
+		}
+	}
+	t.Run("search", func(t *testing.T) {
+		result, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+	t.Run("session", func(t *testing.T) {
+		result, err := store.GetSessionLogs(ctx, sessionID, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+}
+
+func BenchmarkLogListSelectColumns(b *testing.B) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = sqlDB.Close() })
+	store := &RDBLogStore{db: db}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		store.listSelectColumns()
+	}
+}
+
+// setTestIncNumber writes the insert-order number a test picked for row id, when it picked one. The store never
+// writes inc_number, which the database assigns, so a test that picks the numbers sets them with SQL after the
+// insert.
+func setTestIncNumber(t *testing.T, store *RDBLogStore, id string, incNumber *int64) {
+	t.Helper()
+	if incNumber == nil {
+		return
+	}
+	if err := store.db.Exec("UPDATE logs SET inc_number = ? WHERE id = ?", *incNumber, id).Error; err != nil {
+		t.Fatalf("setting inc_number of %s: %v", id, err)
 	}
 }

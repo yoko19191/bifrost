@@ -8,7 +8,7 @@ import { ModelSelector } from "@/components/ui/modelSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { AliasConfig, EffortModels, ModelFamily, ModelFamilyValues } from "@/lib/types/config";
+import { AliasConfig, EffortModels, ModelFamily, ModelFamilyValues, ServiceTier } from "@/lib/types/config";
 import { useGetModelsQuery } from "@/lib/store";
 import { hasEffortModelsConfigured, isLiteralHTTPSURL, SecretVar } from "@/lib/types/schemas";
 import { cn } from "@/lib/utils";
@@ -25,6 +25,7 @@ interface Props {
 	providerName: string;
 	availableModels?: string[];
 	onCleanSourceModels?: (sourceIdsToRemove: string[], fusedBaseIdsToAdd: string[]) => void;
+	serviceTiers?: ServiceTier[]; // tiers the key's provider takes; the setting is hidden when empty
 	disabled?: boolean;
 }
 
@@ -884,6 +885,7 @@ function ExpandedConfigPanel({
 	providerName,
 	disabled,
 	isPattern,
+	serviceTiers,
 }: {
 	aliasName?: string;
 	config: AliasConfig;
@@ -891,8 +893,10 @@ function ExpandedConfigPanel({
 	providerName: string;
 	disabled?: boolean;
 	isPattern?: boolean;
+	serviceTiers: ServiceTier[];
 }) {
 	const { t } = useTranslation("models");
+	const serviceTierId = useId();
 	return (
 		<div className="space-y-6 border-t p-4">
 			<EffortFusionSection
@@ -935,6 +939,27 @@ function ExpandedConfigPanel({
 						</SelectContent>
 					</Select>
 				</FieldRow>
+				{serviceTiers.length > 0 && (
+					<FieldRow htmlFor={serviceTierId} label={t("providers.keys.serviceTier")} hint={t("providers.deployments.serviceTierHint")}>
+						<Select
+							value={config.service_tier ?? "__inherit__"}
+							onValueChange={(v) => onChange({ service_tier: v === "__inherit__" ? undefined : (v as ServiceTier) })}
+							disabled={disabled}
+						>
+							<SelectTrigger id={serviceTierId} className="w-full" data-testid="deployment-service-tier-select">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="__inherit__">{t("providers.deployments.useKeySetting")}</SelectItem>
+								{serviceTiers.map((tier) => (
+									<SelectItem key={tier} value={tier} data-testid={`deployment-service-tier-option-${tier}`}>
+										{tier}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					</FieldRow>
+				)}
 				<FieldRow label={t("modelCatalog.description")} hint={t("providers.deployments.descriptionHint")}>
 					<Textarea
 						value={config.description ?? ""}
@@ -959,6 +984,7 @@ export function DeploymentsTable({
 	providerName,
 	availableModels,
 	onCleanSourceModels,
+	serviceTiers = [],
 	disabled = false,
 }: Props) {
 	const { t } = useTranslation("models");
@@ -1327,6 +1353,7 @@ export function DeploymentsTable({
 											providerName={providerName}
 											disabled={disabled}
 											isPattern={isPattern}
+											serviceTiers={serviceTiers}
 										/>
 									</CollapsibleContent>
 								</div>
@@ -1392,6 +1419,7 @@ export function DeploymentsTable({
 									providerName={providerName}
 									disabled={disabled}
 									isPattern={isRegexEntry(draftRow.name.trim())}
+									serviceTiers={serviceTiers}
 								/>
 							</CollapsibleContent>
 						</div>

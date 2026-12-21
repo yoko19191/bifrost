@@ -99,6 +99,9 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	if s == nil || s.Client == nil || s.Config == nil {
 		return
 	}
+	// Relay jobs settle on their own sweeper, restarted before the logging check so a governance
+	// reload reaches it. Only the logging plugin records relay jobs, so with logging off it has none.
+	s.startEndpointJobSweeper(s.endpointUsageReporter())
 	loggerPlugin, err := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	if err != nil || loggerPlugin == nil {
 		logger.Warn("batch accounting sweeper not wired: logging plugin not found (err=%v)", err)
@@ -125,9 +128,6 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	// Stored interactions (Gemini Deep Research runs) settle once, from their final read; this
 	// sweeper reads the runs no client read to the end.
 	loggerPlugin.StartInteractionAccountingSweeper(&bifrostInteractionPoller{client: s.Client}, time.Minute, s.Config.KVStore)
-	// Relay jobs settle on their own sweeper: they bill to the Relay Logs and
-	// the overall budgets, not through the model catalog.
-	s.startEndpointJobSweeper(s.endpointUsageReporter())
 }
 
 // setSettlementTracer gives the logging plugin the tracer for emitSettlementSpan.
@@ -186,6 +186,9 @@ func (f *bifrostInteractionPoller) PollInteraction(ctx context.Context, job *cst
 	if job == nil || job.Endpoint == "" {
 		return nil, fmt.Errorf("interaction job has no poll path")
 	}
+	if schemas.ModelProvider(job.Provider) == schemas.OpenAI {
+		return f.pollBackgroundResponse(ctx, job)
+	}
 	params := jobaccounting.InteractionParamsFromJob(job)
 	resp, bifrostErr := f.client.Passthrough(internalJobContext(ctx, job.SelectedKeyID), schemas.ModelProvider(job.Provider), &schemas.BifrostPassthroughRequest{
 		Model:      job.Model,
@@ -203,6 +206,21 @@ func (f *bifrostInteractionPoller) PollInteraction(ctx context.Context, job *cst
 		}
 	}
 	return resp, nil
+}
+
+// pollBackgroundResponse reads an OpenAI background response through the typed retrieve, pinned to the
+// key that created it, and reports the run as a passthrough read would.
+func (f *bifrostInteractionPoller) pollBackgroundResponse(ctx context.Context, job *cstables.TableProviderJob) (*schemas.BifrostPassthroughResponse, error) {
+	pollCtx := internalJobContext(ctx, job.SelectedKeyID)
+	pollCtx.SetValue(schemas.BifrostContextKeyJobAccounting, true) // this poll is the settlement
+	resp, bifrostErr := f.client.ResponsesRetrieveRequest(pollCtx, &schemas.BifrostResponsesRetrieveRequest{
+		Provider:   schemas.ModelProvider(job.Provider),
+		ResponseID: job.JobID,
+	})
+	if bifrostErr != nil {
+		return nil, jobaccounting.NewProviderCallError(bifrostErr)
+	}
+	return &schemas.BifrostPassthroughResponse{StatusCode: http.StatusOK, ProviderJob: resp.ProviderJob, ServedModel: resp.Model}, nil
 }
 
 // truncateForError keeps a provider error body short enough for a job row's last_error.

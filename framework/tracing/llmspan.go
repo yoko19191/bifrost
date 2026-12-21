@@ -1254,7 +1254,13 @@ func PopulateFileUploadRequestAttributes(req *schemas.BifrostFileUploadRequest, 
 	if req.Purpose != "" {
 		attrs[schemas.AttrFilePurpose] = string(req.Purpose)
 	}
-	if len(req.File) > 0 {
+	// FileSource is uploaded instead of File when both are set, so its size is the upload's; an
+	// unknown source size is not reported rather than reporting File's length.
+	if req.FileSource != nil {
+		if size := req.FileSource.Size(); size >= 0 {
+			attrs[schemas.AttrFileBytes] = int(size)
+		}
+	} else if len(req.File) > 0 {
 		attrs[schemas.AttrFileBytes] = len(req.File)
 	}
 	// ExtraParams
@@ -1536,7 +1542,9 @@ func extractResponsesOutputMessages(resp *schemas.BifrostResponsesResponse) []Re
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
@@ -1688,11 +1696,22 @@ func extractResponsesInputMessages(messages []schemas.ResponsesMessage) []Respon
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
 			})
+
+		case schemas.ResponsesMessageTypeVideoReadCallOutput,
+			schemas.ResponsesMessageTypeVideoMetadataCallOutput:
+			// Tagged, never expanded: a client-run video_read output carries every sampled frame.
+			summary := ResponsesMessageSummary{Role: "tool", Content: responsesItemTag(&msg, msgType)}
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
+				summary.ToolCallID = *msg.ResponsesToolMessage.CallID
+			}
+			result = append(result, summary)
 
 		case schemas.ResponsesMessageTypeLocalShellCallOutput,
 			schemas.ResponsesMessageTypeShellCallOutput,

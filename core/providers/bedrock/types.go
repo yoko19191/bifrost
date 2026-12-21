@@ -108,6 +108,7 @@ type BedrockConverseRequest struct {
 	PromptVariables                   map[string]BedrockPromptVariable `json:"promptVariables,omitempty"`                   // Prompt variables for prompt management
 	RequestMetadata                   map[string]string                `json:"requestMetadata,omitempty"`                   // Request metadata
 	ServiceTier                       *BedrockServiceTier              `json:"serviceTier,omitempty"`                       // Service tier configuration (note: camelCase in both request and response)
+	OutputConfig                      json.RawMessage                  `json:"outputConfig,omitempty"`                      // Native Converse structured-output configuration
 	Stream                            bool                             `json:"-"`                                           // Whether streaming is requested (internal, not in JSON)
 
 	// Extra params for advanced use cases
@@ -311,6 +312,10 @@ type BedrockDocumentSourceData struct {
 	Bytes      *string            `json:"bytes,omitempty"`      // Base64-encoded document bytes
 	Text       *string            `json:"text,omitempty"`       // Plain text content; Converse rejects it unless the block enables citations
 	S3Location *BedrockS3Location `json:"s3Location,omitempty"` // Optional: S3 location (model-dependent support)
+
+	// URL carries an Anthropic-native url source from the InvokeModel ingress. It is not part
+	// of Converse and never serialized; the Converse egress fetches and inlines it.
+	URL *string `json:"-"`
 }
 
 // BedrockVideoBlock represents a video content block.
@@ -471,6 +476,29 @@ const (
 // BedrockSystemTool represents a Nova-managed system tool
 type BedrockSystemTool struct {
 	Name BedrockSystemToolType `json:"name"` // "nova_grounding" | "nova_code_interpreter"
+}
+
+// BedrockOutputConfig is Converse's outputConfig, which carries native structured output.
+type BedrockOutputConfig struct {
+	TextFormat *BedrockOutputTextFormat `json:"textFormat,omitempty"`
+}
+
+// BedrockOutputTextFormat is outputConfig.textFormat; Type is always "json_schema".
+type BedrockOutputTextFormat struct {
+	Type      string                     `json:"type"`
+	Structure BedrockOutputTextStructure `json:"structure"`
+}
+
+// BedrockOutputTextStructure wraps the JSON schema of a textFormat.
+type BedrockOutputTextStructure struct {
+	JSONSchema BedrockOutputJSONSchema `json:"jsonSchema"`
+}
+
+// BedrockOutputJSONSchema carries the schema as a JSON string, as Converse requires.
+type BedrockOutputJSONSchema struct {
+	Schema      string  `json:"schema"`
+	Name        string  `json:"name"`
+	Description *string `json:"description,omitempty"`
 }
 
 // BedrockToolSpec represents the specification of a tool
@@ -756,7 +784,8 @@ type BedrockGuardrailTraceDetail struct {
 
 // BedrockCountTokensRequest represents a Bedrock CountTokens API request
 type BedrockCountTokensRequest struct {
-	Input struct {
+	ModelID string `json:"-"` // From URL path
+	Input   struct {
 		Converse    *BedrockConverseRequest             `json:"converse,omitempty"`
 		InvokeModel *BedrockCountTokensInvokeModelInput `json:"invokeModel,omitempty"`
 	} `json:"input"`
@@ -786,7 +815,10 @@ type BedrockInvokeMessagesResponse struct {
 	Model        string                              `json:"model"`
 	StopReason   string                              `json:"stop_reason,omitempty"`
 	StopSequence *string                             `json:"stop_sequence,omitempty"`
+	StopDetails  *schemas.ResponsesStopDetails       `json:"stop_details,omitempty"` // Refusal detail; set only when stop_reason is "refusal"
 	Usage        *BedrockInvokeMessagesUsage         `json:"usage,omitempty"`
+
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"` // Claude Code auto-mode verdicts, forwarded unchanged
 
 	GuardrailAction string          `json:"amazon-bedrock-guardrailAction,omitempty"` // "INTERVENED" or "NONE" when a guardrail applied
 	Trace           json.RawMessage `json:"amazon-bedrock-trace,omitempty"`           // Guardrail trace when the caller enabled it
@@ -854,7 +886,14 @@ type BedrockInvokeMessagesUsage struct {
 	OutputTokens             int                                       `json:"output_tokens"`
 	CacheCreationInputTokens int                                       `json:"cache_creation_input_tokens,omitempty"`
 	CacheReadInputTokens     int                                       `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            *BedrockInvokeMessagesCacheCreation       `json:"cache_creation,omitempty"`
 	OutputTokensDetails      *BedrockInvokeMessagesOutputTokensDetails `json:"output_tokens_details,omitempty"` // Extended-thinking breakdown; absent on non-thinking responses
+}
+
+// BedrockInvokeMessagesCacheCreation breaks down cache writes by their TTL.
+type BedrockInvokeMessagesCacheCreation struct {
+	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
 }
 
 // BedrockInvokeMessagesOutputTokensDetails breaks down output_tokens for extended-thinking responses.
@@ -1405,6 +1444,28 @@ type BedrockModel struct {
 // BedrockListModelsResponse represents the response from AWS Bedrock's ListFoundationModels API
 type BedrockListModelsResponse struct {
 	ModelSummaries []BedrockModel `json:"modelSummaries"`
+}
+
+// BedrockInferenceProfileModel is one model ARN an inference profile routes to.
+type BedrockInferenceProfileModel struct {
+	ModelArn string `json:"modelArn"`
+}
+
+// BedrockInferenceProfileSummary is one entry of AWS Bedrock's ListInferenceProfiles response.
+type BedrockInferenceProfileSummary struct {
+	InferenceProfileArn  string                         `json:"inferenceProfileArn"`
+	InferenceProfileID   string                         `json:"inferenceProfileId"`
+	InferenceProfileName string                         `json:"inferenceProfileName"`
+	Description          string                         `json:"description,omitempty"`
+	Models               []BedrockInferenceProfileModel `json:"models"`
+	Status               string                         `json:"status"`
+	Type                 string                         `json:"type"`
+}
+
+// BedrockListInferenceProfilesResponse represents the response from AWS Bedrock's ListInferenceProfiles API
+type BedrockListInferenceProfilesResponse struct {
+	InferenceProfileSummaries []BedrockInferenceProfileSummary `json:"inferenceProfileSummaries"`
+	NextToken                 *string                          `json:"nextToken,omitempty"`
 }
 
 // ==================== FILE TYPES (S3 WRAPPER) ====================

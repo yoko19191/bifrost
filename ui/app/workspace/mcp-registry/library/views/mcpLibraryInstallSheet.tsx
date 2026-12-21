@@ -15,13 +15,13 @@ import { useForm } from "react-hook-form";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
-	authScopeOf,
 	buildMCPClientPayload,
 	getHeadersValidationError,
 	MCPClientFormFields,
 	useMCPClientFormSatellites,
 	validateMCPClientForm,
 } from "../../views/mcpClientFormFields";
+import { authScopeOf } from "../../views/mcpClientsTable.utils";
 import { MCPHeadersAuthorizer } from "../../views/mcpHeadersAuthorizer";
 import { OAuth2Authorizer } from "../../views/oauth2Authorizer";
 import { shouldSeedHeaders } from "./mcpLibraryInstallSheet.utils";
@@ -76,6 +76,8 @@ function buildInitialValues(server: MCPLibraryEntry): CreateMCPClientRequest {
 		endpoint_slug: metaEndpointSlug,
 		is_code_mode_client: metaCodeMode,
 		allow_by_default: metaAllowByDefault,
+		server_type_on_slug: "inherit",
+		last_user_credential: "inherit",
 		is_ping_available: true,
 		connection_type: server.connection_type || "http",
 		connection_string: isStdio ? undefined : { value: server.connection_url || "", ref: "" },
@@ -101,6 +103,10 @@ function authHelpText(authType: MCPAuthType | string | undefined, t: TFunction<"
 			return t("library.install.helpPerUserHeaders");
 		case "token_exchange":
 			return t("library.install.helpTokenExchange");
+		case "client_credentials":
+			return t("library.install.helpClientCredentials");
+		case "aws_sigv4":
+			return t("library.install.helpAwsSigV4");
 		default:
 			return t("library.install.helpNone");
 	}

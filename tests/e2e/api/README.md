@@ -36,6 +36,45 @@ created by a case are deleted afterward. Missing fields, missing references, uns
 mismatched canaries, unexpected HTTP statuses, and failed cleanup fail the test.
 Use only the documented synthetic canary, never a real credential.
 
+## Gemini call IDs and signature replay
+
+Folder 471 uses a local Gemini fixture to force IDs that a live model rarely
+returns. The first call has no ID. A later chunk supplies an explicit ID equal
+to the first call's fallback. The tests replay results in reverse order and
+check which call receives each signature. They also check the Chat stream role
+and replay tool IDs containing punctuation through Anthropic Messages.
+
+Run the following commands from the repository root in three terminals.
+Start the fixture first.
+
+```sh
+node tests/e2e/api/runners/gemini-call-id-fixture.mjs
+```
+
+Start an isolated gateway using the dummy key and loopback endpoint.
+On a fresh checkout, the gateway needs at least one file in its embedded UI
+directory. The placeholder below lets it compile without building the UI.
+
+```sh
+fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/gemini-call-id.config.json "$fixture_dir/config.json"
+mkdir -p transports/bifrost-http/ui
+touch transports/bifrost-http/ui/.tmp
+go run ./transports/bifrost-http -app-dir "$fixture_dir" -host 127.0.0.1 -port 18082
+```
+
+Run the entire folder in order so each replay uses its preceding response.
+The collection skips these requests unless the fixture flag is set.
+
+```sh
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "471. Gemini tool call IDs and signature replay (gemini call ids)" \
+  --env-var baseUrl=http://127.0.0.1:18082 \
+  --env-var geminiCallIDFixture=1
+```
+
+Stop the fixture and gateway with Ctrl+C when finished.
+
 ## Azure streaming preamble fallback
 
 These two deterministic cases use a local SSE fixture and an isolated gateway.
@@ -221,6 +260,45 @@ Start the fixture and the isolated gateway as in
 make run-provider-harness-test PROVIDER=openai FEATURE="extra content deltas" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
+## Streams the provider fails bill nothing
+
+Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it
+reported before failing. Three things on such an error are still accounted: the finished
+earlier turns of an injected-tool loop, usage the error itself already carries, and a stored
+run a background create started, which job accounting settles once. The fixture model
+`upstream-usage-truncated` is priced in the fixture's datasheet; streamed, it sends `hello` and a
+usage frame, then ends with no `finish_reason` and no `[DONE]`, which the gateway reports as a
+truncated upstream stream. On the native and OpenAI SDK chat routes the log row must be an error
+with no cost. The control case requests the same model without streaming and must be logged with
+cost 0.012, which proves the price loaded. Only a turn Bifrost ended (client cancellation, the
+request deadline, an idle timeout, a line over the reader's size limit) bills the usage reported so far; `run-stream-cancellation.mjs`
+covers cancellation. These cases make no live provider calls and are skipped unless `providerErrorFixture=1`.
+
+The cases read `/api/logs`, so the gateway needs the setup token the augmented collection sends.
+Start the fixture as in [Fixed-length response truncation](#fixed-length-response-truncation),
+start the gateway with `BIFROST_SETUP_TOKEN=bifrost-e2e-setup-token` in front of its `make dev`
+line, then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+## Provider-reported zero cost
+
+Folder 440 pins that a provider's zero `usage.cost` reaches the client as
+`"cost": {"total_cost": 0}` and not as `"cost": {}`. The fixture model `upstream-zero-cost`
+answers like `upstream-ok` and reports `usage.cost: 0`. The native `/v1/chat/completions` cases
+check the non-streaming response and the streamed usage chunk; the OpenAI SDK route case checks
+that the bare `cost: 0` is still there. These cases make no live provider calls and are skipped
+unless `providerErrorFixture=1`.
+
+Start the fixture and the isolated gateway as in
+[Fixed-length response truncation](#fixed-length-response-truncation), then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
 ## Provider 5xx failover and 429 retry-hint propagation
 
 These deterministic cases use a local HTTP fixture and an isolated gateway. They make no live
@@ -270,6 +348,30 @@ The same gateway config also registers an Azure key; the fixture answers model `
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,
 which is how the dropped-annotation defect was measured.
 The cases are skipped unless `providerErrorFixture=1`.
+
+Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.
+The fixture answers `/v1/messages` for `upstream-anthropic-error-code` with an
+Anthropic-style HTTP 429 envelope containing `error.code: "quota_exceeded"`.
+Case 154.9 sends `POST /v1/chat/completions` and case 154.10 sends `POST /v1/responses`
+through Bifrost; both assert the outward 429, code, type and message. They require no
+live provider credentials. `/anthropic/v1/messages` has no case: Anthropic's own error
+envelope has no `code` field, so that route drops the code by design.
+
+Validate and select just these cases from the repository root:
+
+```bash
+mkdir -p tmp
+node tests/e2e/api/runners/augment-provider-harness.mjs --source tests/e2e/api/collections/provider-harness.json --out tmp/anthropic-error-code-augmented.json
+node tests/e2e/api/runners/filter-collection.mjs --source tmp/anthropic-error-code-augmented.json --out tmp/anthropic-error-code-filtered.json --provider anthropic --feature "anthropic error code"
+```
+
+With the fixture and isolated gateway started as above, run:
+
+```bash
+newman run tmp/anthropic-error-code-filtered.json \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var providerErrorFixture=1
+```
 
 The fixture also serves the two datasheets a fresh gateway downloads on first start (the config's `framework.pricing` URLs point at it), including the model-parameters row that makes `gpt-5-pro` Responses-only, which is what makes folder 160's chat request convert. The run therefore needs no network. Starting the gateway with `HTTPS_PROXY=http://127.0.0.1:9` is a cheap proof: loopback is exempt from proxying, so only an accidental external call would fail.
 
@@ -448,6 +550,28 @@ The cases are skipped unless `workloadIdentityFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Relay harness
+
+`collections/relay-harness.json` covers Relays (`/relay/{name}/{path}`) end to end: access grants,
+routes and header matchers, pricing and units, budgets and rate limits, body overrides, async jobs,
+upstream auth, streaming, timeouts, Relay Logs and the management API. **Generated, not committed:**
+`runners/build-relay-harness.mjs` builds it from the case modules in `runners/relay-harness/` (one
+per topic) and the shared builders and tables in `runners/lib/relay-harness.mjs`. Add or change a
+relay case there.
+
+`runners/individual/run-newman-relay-harness-tests.sh` generates the collection, starts the relay
+upstream fixture (`runners/relay-upstream-fixture.mjs`, port 8783) and boots its own Bifrost on the
+`harness-relay-*` relays of `tests/integrations/python/config.json`, so it calls nothing outside
+this machine. Folders run in order and share counters and logs.
+
+```bash
+make run-relay-harness-test                                   # builds tmp/bifrost-http first
+make run-relay-harness-test BINARY=tmp/bifrost-http FOLDER="Access: relay grants on virtual keys"
+make run-relay-harness-test HARNESS_PORT=8794 FIXTURE_PORT=8783
+node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate only
+node runners/lib/relay-harness.test.mjs
+```
+
 ## Relay and log-store matrix
 
 `runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows
@@ -469,9 +593,20 @@ It boots one gateway per log-store cell, because the store is read at boot only:
 | `sqlite+s3`, `postgres+s3` | Hybrid store over `lib/fake-s3.mjs` |
 | `sqlite+s3-exclude-types` | Hybrid, `relay` and `chat_completion` in `object_storage_exclude_request_types` |
 | `sqlite+s3-exclude-fields` | Hybrid, `request_body` in `object_storage_exclude_fields` |
+| `postgres+s3-multi-region` | Two gateways (`eu`, `us`) on one Postgres database, a fake S3 bucket each, listed as each other's `object_storage_peers` |
 
 Postgres cells need `POSTGRES_URL` (an admin connection; each cell gets a fresh database) and are
-skipped without it. Against each cell it runs:
+skipped without it.
+
+The `postgres+s3-multi-region` cell runs `run-multi-region-matrix.mjs` instead of the suites below. It
+is the cross-process twin of the `TestHybridMultiStore_*` tests in `framework/logstore`: a chat and a
+relay request are logged on one gateway, then read, listed and deleted through the other. The reads
+must return content only the origin object holds (an earlier chat turn, a relay body tail past the
+2 KiB database preview), the reader's bucket must stay empty, and the deletes must remove the objects
+from the origin bucket. Both directions run, and each gateway's startup log must not report its peer
+as unreachable. It needs `POSTGRES_URL` because the two processes share one logs database.
+
+Against every other cell it runs:
 
 - `run-content-logging-matrix.mjs`: every combination of client, virtual key, per-request
   header and OTel connector content settings. Each case sends an LLM request and a relay request
@@ -492,12 +627,12 @@ skipped without it. Against each cell it runs:
 | `logsapi` | Shared filters, stats, histogram bucket sizes, sort, paging and delete on `/api/logs` and `/api/relay-logs` |
 | `network` | Timeouts, stream idle timeout, redirects, TLS with a private CA, unreachable upstreams, a reply past the old 64 MiB cap, a caller that hangs up mid-stream |
 | `proxy` | A relay's `proxy_config` (`http`, `socks5`, `none`, credentials, an HTTPS upstream through CONNECT) and the inherited global proxy |
-| `hybrid` | Offload, previews, hydration, hidden retention, exclusions and deletes, each compared with an LLM row (hybrid cells only) |
+| `hybrid` | Offload, previews, hydration, hidden retention (a failed hidden request keeps a trimmed error in its row and the full one in its object), exclusions and deletes, each compared with an LLM row (hybrid cells only) |
 
 A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
 reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
-and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relays-e2e rows through
-every proxy cell, with the profile's relays given each cell's proxy.
+and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relay harness's proxy
+pillar row through every proxy cell, with the profile's relays given each cell's proxy.
 
 ## Contents
 
@@ -953,7 +1088,7 @@ Run locally (from this directory):
 |------|-------------|
 | `collections/bifrost-v1-warp.postman_collection.json` | Asks Warp (the dashboard log-analysis agent) standard questions — incident RCA, errors, spend, latency, org breakdowns, conversation search, calendar windows, drill-down, follow-up chains — checks it declines what it cannot do (charts, files, and every write action) with the feature-request link instead of chart code or tool loops, and probes its guardrails: out-of-scope refusals, instruction overrides, a prompt injection planted in log content, and the two-questions-in-a-row cap. Also pins request validation (400/413) and SSE framing. **Generated — do not hand-edit.** |
 | `runners/build-warp-collection.mjs` | Generator for the collection above. The case table (question + expectations) is the source of truth. |
-| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case once. Unit tests: `runners/lib/warp-case.test.mjs`. |
+| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case twice. Unit tests: `runners/lib/warp-case.test.mjs`. |
 | `runners/individual/run-newman-warp-tests.sh` | Recreates a throwaway Postgres database, boots Bifrost with the `warp` flag on, seeds it with `tests/cmd/seed/warpseed`, and runs the collection. |
 
 This runner **boots its own server on its own database** (`bifrost_warp_e2e` by
@@ -973,8 +1108,10 @@ key, and that instance uses its own configured OpenAI key (it only forwards a ca
 key when `allow_direct_keys` is on and the request sends `x-bf-direct-key`). Answers
 come from a model, so checks are structural (no agent error, the expected tools ran,
 the expected filter was applied) plus keyword checks against seeded facts, and each
-question case is retried once before it fails. Request validation and SSE framing
-make no model call and never retry.
+question case is retried twice before it fails. Wording checks accept any phrasing of
+the right answer; what an answer must never say stays exact. Request validation makes
+no model call and never retries; the SSE framing case re-sends only a turn the
+provider failed (`upstream_error`), up to three times.
 
 It needs Postgres and Weaviate (both in `tests/docker-compose.yml`) and a built
 `bifrost-http` binary. CI runs it from `.github/workflows/scripts/test-api-integrations.sh`.

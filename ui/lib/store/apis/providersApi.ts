@@ -35,6 +35,7 @@ export interface ModelResponse {
 }
 
 export interface ListModelsResponse {
+	classifier_score_supported?: boolean;
 	models: ModelResponse[];
 	total: number;
 }
@@ -195,6 +196,8 @@ export interface GetModelsRequest {
 	unfiltered?: boolean;
 	/** Lists only models that serve decisions natively. */
 	decisions?: boolean;
+	classifierText?: boolean;
+	classifierScore?: boolean;
 }
 
 export interface GetBaseModelsRequest {
@@ -581,7 +584,7 @@ export const providersApi = baseApi.injectEndpoints({
 
 		// Get models with optional filtering
 		getModels: builder.query<ListModelsResponse, GetModelsRequest>({
-			query: ({ query, provider, keys, vks, limit, offset, unfiltered, decisions }) => {
+			query: ({ query, provider, keys, vks, limit, offset, unfiltered, decisions, classifierText, classifierScore }) => {
 				const params = new URLSearchParams();
 				if (query) params.append("query", query);
 				if (provider) params.append("provider", provider);
@@ -590,6 +593,8 @@ export const providersApi = baseApi.injectEndpoints({
 				if (limit !== undefined) params.append("limit", limit.toString());
 				if (offset !== undefined) params.append("offset", offset.toString());
 				if (unfiltered !== undefined) params.append("unfiltered", unfiltered.toString());
+				if (classifierScore) params.append("classifier_score", "true");
+				if (classifierText) params.append("classifier_text", "true");
 				if (decisions) params.append("decisions", "true");
 				return `/models?${params.toString()}`;
 			},

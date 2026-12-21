@@ -133,6 +133,7 @@ var chatParamsKnownFields = map[string]bool{
 	"parallel_tool_calls":    true,
 	"presence_penalty":       true,
 	"prompt_cache_key":       true,
+	"prompt_cache_options":   true,
 	"prompt_cache_retention": true,
 	"reasoning":              true,
 	"reasoning_effort":       true,
@@ -154,10 +155,12 @@ var chatParamsKnownFields = map[string]bool{
 
 var responsesParamsKnownFields = map[string]bool{
 	"model":                  true,
+	"access_programs":        true,
 	"input":                  true,
 	"fallbacks":              true,
 	"stream":                 true,
 	"background":             true,
+	"background_options":     true,
 	"conversation":           true,
 	"include":                true,
 	"instructions":           true,
@@ -167,6 +170,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"parallel_tool_calls":    true,
 	"previous_response_id":   true,
 	"prompt_cache_key":       true,
+	"prompt_cache_options":   true,
 	"prompt_cache_retention": true,
 	"reasoning":              true,
 	"safety_identifier":      true,
@@ -1519,37 +1523,52 @@ func readDecisionMultipart(ctx *fasthttp.RequestCtx) (map[string][]byte, error) 
 	return files, nil
 }
 
-// attachDecisionFiles gives each image part sent by reference the bytes of the file
-// part its name points at. files is nil for a JSON request, where no part can name a
-// file. Only what the request cannot be built from is rejected, each a 400 Typesafe's
-// own multipart rules also give: a name with no file part, two parts naming one file,
-// and a file part no image part names. A file part takes precedence over data.
+// attachDecisionFiles gives each part that names a file part, an image sent by
+// reference or an input_file, the bytes of the file part its name points at, so a
+// large file arrives as raw bytes rather than base64 in the JSON. files is nil for a
+// JSON request, where no part can name a file. Only what the request cannot be built
+// from is rejected, each a 400 Typesafe's own multipart rules also give: a name with
+// no file part, two parts naming one file, and a file part no part names. An image's
+// file part takes precedence over its data; an input_file sends its bytes one way
+// only, so naming a file part as well as sending data or a url is rejected.
 func attachDecisionFiles(input *schemas.DecisionInput, files map[string][]byte) error {
 	used := make(map[string]string, len(files))
 	for m := range input.Messages {
 		parts := input.Messages[m].Content.Parts
 		for i := range parts {
 			part := &parts[i]
-			if !part.IsAsset() || part.Name == nil {
+			if part.Name == nil {
+				continue
+			}
+			var label string
+			switch {
+			case part.IsAsset():
+				label = fmt.Sprintf("input_image part %q", *part.ID)
+			case part.Type == schemas.DecisionInputPartTypeFile:
+				label = "input_file part"
+				if part.Data.File != nil || part.URL != nil {
+					return fmt.Errorf("input_file part names file part %q and also sends data or url; send its bytes one way", *part.Name)
+				}
+			default:
 				continue
 			}
 			if files == nil {
-				return fmt.Errorf("input_image part %q names file part %q, which needs a multipart request", *part.ID, *part.Name)
+				return fmt.Errorf("%s names file part %q, which needs a multipart request", label, *part.Name)
 			}
 			data, ok := files[*part.Name]
 			if !ok {
-				return fmt.Errorf("input_image part %q names part %q, which the request does not carry", *part.ID, *part.Name)
+				return fmt.Errorf("%s names part %q, which the request does not carry", label, *part.Name)
 			}
 			if other, taken := used[*part.Name]; taken {
-				return fmt.Errorf("input_image parts %q and %q both name part %q", other, *part.ID, *part.Name)
+				return fmt.Errorf("%s and %s both name part %q", other, label, *part.Name)
 			}
-			used[*part.Name] = *part.ID
+			used[*part.Name] = label
 			part.Data.File = data
 		}
 	}
 	for name := range files {
 		if _, ok := used[name]; !ok {
-			return fmt.Errorf("multipart part %q is not named by any input_image part", name)
+			return fmt.Errorf("multipart part %q is not named by any input_image or input_file part", name)
 		}
 	}
 	return nil
@@ -1797,32 +1816,6 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	}, nil
 }
 
-// speechAttachmentFilename derives the download filename from the requested
-// audio format so non-MP3 responses aren't mislabeled as "speech.mp3". The
-// format may be OpenAI-style ("opus", "wav", "flac", ...) or ElevenLabs-style
-// with a codec/rate prefix ("mp3_22050_32", "pcm_16000", "ulaw_8000"). Unknown
-// or empty formats fall back to mp3 (the API default).
-func speechAttachmentFilename(responseFormat string) string {
-	ext := "mp3"
-	switch {
-	case strings.HasPrefix(responseFormat, "opus"):
-		ext = "opus"
-	case strings.HasPrefix(responseFormat, "aac"):
-		ext = "aac"
-	case strings.HasPrefix(responseFormat, "flac"):
-		ext = "flac"
-	case strings.HasPrefix(responseFormat, "wav"):
-		ext = "wav"
-	case strings.HasPrefix(responseFormat, "pcm"):
-		ext = "pcm"
-	case strings.HasPrefix(responseFormat, "ulaw"):
-		ext = "ulaw"
-	case strings.HasPrefix(responseFormat, "alaw"):
-		ext = "alaw"
-	}
-	return "speech." + ext
-}
-
 // speech handles POST /v1/audio/speech - Process speech completion requests.
 // ElevenLabs sound-effect models (e.g. "eleven_text_to_sound_v2") also flow
 // through here; the provider routes them to /v1/sound-generation by model id,
@@ -1835,7 +1828,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 	}
 	// Filename tracks the requested audio format (prepareSpeechRequest guarantees
 	// req.SpeechParameters is non-nil, so ResponseFormat is safe to read here).
-	attachmentFilename := speechAttachmentFilename(req.ResponseFormat)
+	attachmentFilename := lib.SpeechAttachmentFilename(req.ResponseFormat)
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
 	if bifrostCtx == nil {
@@ -1886,7 +1879,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", "audio/mpeg")
+	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)
@@ -2102,6 +2095,9 @@ func (h *CompletionHandler) responsesRetrieve(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		bifrostReq.StartingAfter = schemas.Ptr(n)
+	}
+	if raw := ctx.QueryArgs().Peek("last_event_id"); len(raw) > 0 {
+		bifrostReq.LastEventID = schemas.Ptr(string(raw))
 	}
 	if raw := ctx.QueryArgs().Peek("include_obfuscation"); len(raw) > 0 {
 		b, err := strconv.ParseBool(string(raw))
@@ -2485,7 +2481,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// write-failure detector too few chances to fire before the stream finished).
 		// A periodic no-op heartbeat forces an extra write attempt during otherwise-idle
 		// gaps, closing that window without touching fasthttp's connection internals.
-		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
+		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 
 		defer func() {
 			// Must run before reader.Done(): closing eventCh while the heartbeat goroutine
@@ -2623,13 +2619,16 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			sent := reader.SendEvent(eventType, chunkJSON)
 			streamClientWriteNs += time.Since(writeStart).Nanoseconds()
 			if !sent {
-				cancel() // Client disconnected, cancel upstream stream
+				// Client disconnected: cancel upstream, unless on_client_disconnect keeps it running.
+				lib.CancelOnClientDisconnect(bifrostCtx, cancel)
 				// Drain remaining chunks so the provider goroutine's defer
 				// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
 				// before our own defer fires traceCompleter. Without this, Inject runs
 				// against an empty pendingLogsToInject and the cancellation log is orphaned.
+				// A call kept running drains to its natural end, so its real usage is logged.
 				for range stream {
 				}
+				cancel()
 				return
 			}
 		}
@@ -4159,13 +4158,13 @@ func decodeStorageFileID(id string) string {
 	return id
 }
 
-// fileUpload handles POST /v1/files - Upload a file
-func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
+// prepareFileUploadRequest parses a POST /v1/files multipart form into a BifrostFileUploadRequest.
+// On failure it returns the HTTP status and the message to send.
+func prepareFileUploadRequest(ctx *fasthttp.RequestCtx) (*schemas.BifrostFileUploadRequest, int, error) {
 	// Parse multipart form
 	form, err := ctx.MultipartForm()
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Failed to parse multipart form: %v", err))
-		return
+		return nil, fasthttp.StatusBadRequest, fmt.Errorf("Failed to parse multipart form: %v", err)
 	}
 
 	// Get provider from query parameters or header
@@ -4180,15 +4179,13 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 	}
 
 	if provider == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "provider query parameter or x-model-provider header is required")
-		return
+		return nil, fasthttp.StatusBadRequest, errors.New("provider query parameter or x-model-provider header is required")
 	}
 
 	// Extract purpose (required)
 	purposeValues := form.Value["purpose"]
 	if len(purposeValues) == 0 || purposeValues[0] == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "purpose is required")
-		return
+		return nil, fasthttp.StatusBadRequest, errors.New("purpose is required")
 	}
 	purpose := purposeValues[0]
 
@@ -4207,8 +4204,7 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		file, err := fileHeader.Open()
 		if err != nil {
 			logger.Warn("Failed to open uploaded file: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Internal Server Error")
-			return
+			return nil, fasthttp.StatusInternalServerError, errors.New("Internal Server Error")
 		}
 		defer file.Close()
 
@@ -4216,8 +4212,7 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		fileData, err = io.ReadAll(file)
 		if err != nil {
 			logger.Warn("Failed to read uploaded file: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Internal Server Error")
-			return
+			return nil, fasthttp.StatusInternalServerError, errors.New("Internal Server Error")
 		}
 	} else if len(form.Value["filename"]) > 0 {
 		filename = form.Value["filename"][0]
@@ -4242,9 +4237,25 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		storageConfig = &schemas.FileStorageConfig{GCS: gcs}
 	}
 
+	// Expiration config in bracket notation, read the same way as the /openai route.
+	var expiresAfter *schemas.FileExpiresAfter
+	if anchorValues := form.Value["expires_after[anchor]"]; len(anchorValues) > 0 && anchorValues[0] != "" {
+		expiresAfter = &schemas.FileExpiresAfter{Anchor: anchorValues[0]}
+	}
+	if secondsValues := form.Value["expires_after[seconds]"]; len(secondsValues) > 0 && secondsValues[0] != "" {
+		seconds, err := strconv.Atoi(secondsValues[0])
+		if err != nil {
+			return nil, fasthttp.StatusBadRequest, errors.New("invalid expires_after[seconds] value: " + secondsValues[0])
+		}
+		if expiresAfter == nil {
+			expiresAfter = &schemas.FileExpiresAfter{}
+		}
+		expiresAfter.Seconds = seconds
+	}
+
 	// Collect unknown form fields as extra params (multipart — cannot use extractExtraParams which expects JSON).
 	// gcs_bucket/gcs_prefix are consumed into StorageConfig above; other providers (e.g. Bedrock s3_bucket) still flow through here.
-	fileUploadKnownFields := map[string]bool{"file": true, "purpose": true, "provider": true, "filename": true, "content_type": true, "gcs_bucket": true, "gcs_prefix": true}
+	fileUploadKnownFields := map[string]bool{"file": true, "purpose": true, "provider": true, "filename": true, "content_type": true, "gcs_bucket": true, "gcs_prefix": true, "expires_after[anchor]": true, "expires_after[seconds]": true}
 	extraParams := map[string]interface{}{}
 	for k, vals := range form.Value {
 		if !fileUploadKnownFields[k] && len(vals) > 0 && vals[0] != "" {
@@ -4253,14 +4264,24 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Build Bifrost file upload request
-	bifrostFileReq := &schemas.BifrostFileUploadRequest{
+	return &schemas.BifrostFileUploadRequest{
 		Provider:      schemas.ModelProvider(provider),
 		File:          fileData,
 		Filename:      filename,
 		Purpose:       schemas.FilePurpose(purpose),
 		ContentType:   contentType,
 		StorageConfig: storageConfig,
+		ExpiresAfter:  expiresAfter,
 		ExtraParams:   extraParams,
+	}, 0, nil
+}
+
+// fileUpload handles POST /v1/files - Upload a file
+func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
+	bifrostFileReq, status, err := prepareFileUploadRequest(ctx)
+	if err != nil {
+		SendError(ctx, status, err.Error())
+		return
 	}
 
 	// Convert context

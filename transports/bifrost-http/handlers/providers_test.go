@@ -183,6 +183,49 @@ func TestAddProvider_ReloadsRuntimeEvenWhenModelDiscoveryIsSkipped(t *testing.T)
 	}
 }
 
+// A custom provider created with no keys (direct-key callers bring their own) must resolve
+// by its "name/model" prefix from creation, and stop resolving once deleted.
+func TestAddProvider_ZeroKeyCustomProviderResolvesByPrefix(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+
+	const name = schemas.ModelProvider("harness-zero-key-direct")
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(name) })
+	h := &ProviderHandler{
+		inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}},
+		modelsManager: &mockModelsManager{},
+	}
+	body, err := sonic.Marshal(providerCreatePayload{
+		Provider:             name,
+		CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal request body: %v", err)
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/api/providers")
+	ctx.Request.SetBody(body)
+
+	h.addProvider(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if provider, model := schemas.ParseModelString(string(name)+"/gpt-4o-mini", ""); provider != name || model != "gpt-4o-mini" {
+		t.Fatalf("after create: ParseModelString = (%q, %q), want (%q, %q)", provider, model, name, "gpt-4o-mini")
+	}
+
+	delCtx := &fasthttp.RequestCtx{}
+	delCtx.Request.Header.SetMethod(fasthttp.MethodDelete)
+	delCtx.SetUserValue("provider", string(name))
+	h.deleteProvider(delCtx)
+
+	if provider, _ := schemas.ParseModelString(string(name)+"/gpt-4o-mini", ""); provider != "" {
+		t.Fatalf("after delete: prefix still resolves to %q", provider)
+	}
+}
+
 // TestAddProvider_CustomProviderBaseTypes pins which base_provider_type values
 // the provider API accepts: typesafe is a supported base, vertex is not.
 func TestAddProvider_CustomProviderBaseTypes(t *testing.T) {
@@ -309,6 +352,65 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 			}
 			if len(modelsManager.reloadCalls) != 0 {
 				t.Fatalf("rejected update reloaded the provider: %v", modelsManager.reloadCalls)
+			}
+		})
+	}
+}
+
+// raw_request_response_mode is validated on update: an unknown value is rejected and leaves
+// the stored provider alone, a known one is saved.
+func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	for _, tt := range []struct {
+		mode       schemas.RawRequestResponseMode
+		wantStatus int
+		wantStored schemas.RawRequestResponseMode
+	}{
+		{"failures", fasthttp.StatusBadRequest, ""},
+		{schemas.RawRequestResponseModeErrorsOnly, fasthttp.StatusOK, schemas.RawRequestResponseModeErrorsOnly},
+	} {
+		t.Run(string(tt.mode), func(t *testing.T) {
+			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
+			networkConfig := schemas.NetworkConfig{BaseURL: "https://1.1.1.1/v1"}
+			h := &ProviderHandler{
+				inMemoryStore: &lib.Config{
+					ClientConfig: &configstore.ClientConfig{},
+					Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+						"mock-openai": {
+							NetworkConfig:            &networkConfig,
+							ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+							CustomProviderConfig:     customConfig,
+						},
+					},
+				},
+				modelsManager: &mockModelsManager{},
+			}
+			attachBifrostClient(t, h.inMemoryStore)
+
+			mode := tt.mode
+			body, err := schemas.MarshalSorted(providerUpdatePayload{
+				NetworkConfig:            networkConfig,
+				ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+				CustomProviderConfig:     customConfig,
+				RawRequestResponseMode:   &mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+			ctx.Request.SetRequestURI("/api/providers/mock-openai")
+			ctx.Request.SetBody(body)
+			ctx.SetUserValue("provider", "mock-openai")
+
+			h.updateProvider(ctx)
+
+			if ctx.Response.StatusCode() != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", ctx.Response.StatusCode(), tt.wantStatus, ctx.Response.Body())
+			}
+			if got := h.inMemoryStore.Providers["mock-openai"].RawRequestResponseMode; got != tt.wantStored {
+				t.Fatalf("stored raw_request_response_mode = %q, want %q", got, tt.wantStored)
 			}
 		})
 	}
@@ -444,6 +546,24 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 				t.Fatalf("rejected update reloaded the provider: %v", modelsManager.reloadCalls)
 			}
 		})
+	}
+}
+
+func TestProviderWrites_RejectUnknownClientDisconnectMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	h := &ProviderHandler{
+		inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}},
+		modelsManager: &mockModelsManager{},
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "on_client_disconnect": {"stream": "finish"}}`))
+	h.addProvider(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "on_client_disconnect") {
+		t.Fatalf("expected on_client_disconnect rejection, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if len(h.inMemoryStore.Providers) != 0 {
+		t.Fatal("invalid provider was persisted")
 	}
 }
 
@@ -1658,6 +1778,39 @@ func TestListModels_DecisionsPerplexityListsDeciders(t *testing.T) {
 	}
 }
 
+// TestListModels_DecisionsFireworksListsRune pins that decisions=true lists
+// Fireworks' Rune model, under any name Fireworks accepts for it, and not its
+// chat models.
+func TestListModels_DecisionsFireworksListsRune(t *testing.T) {
+	SetLogger(&mockLogger{})
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	models := []string{"accounts/fireworks/models/rune", "rune", "accounts/fireworks/models/glm-5p3-flash"}
+	h := providerHandlerForTest(schemas.Fireworks, []schemas.Key{{ID: "key-a"}}, models, models)
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod("GET")
+	ctx.Request.SetRequestURI("/api/models?provider=fireworks&decisions=true&limit=10")
+	h.listModels(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp ListModelsResponse
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	names := make([]string, 0, len(resp.Models))
+	for _, model := range resp.Models {
+		names = append(names, model.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"accounts/fireworks/models/rune", "rune"}; !slices.Equal(names, want) {
+		t.Fatalf("expected %v, got %v", want, names)
+	}
+}
+
 // TestListModels_DecisionsOllamaListsSystemOneModels pins that decisions=true
 // lists Ollama's System One models, tagged or not, and not its chat models.
 func TestListModels_DecisionsOllamaListsSystemOneModels(t *testing.T) {
@@ -1720,6 +1873,46 @@ func TestListModels_DecisionsBasetenListsDecisionModels(t *testing.T) {
 	slices.Sort(names)
 	if want := []string{"decision-models/baseten-elephant-9b-latest", "decision-models/baseten-joey-2b-latest"}; !slices.Equal(names, want) {
 		t.Fatalf("expected %v, got %v", want, names)
+	}
+}
+
+// TestListModels_DecisionsGeminiListsDecisionModels pins that decisions=true lists
+// Gemini's Decision models, which its Decision call serves on /v1beta/decisions, and
+// not its chat models, for Gemini itself and for a custom provider on the Gemini
+// base, which its Decision gates by the same name.
+func TestListModels_DecisionsGeminiListsDecisionModels(t *testing.T) {
+	SetLogger(&mockLogger{})
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, "my-gemini"} {
+		models := []string{"gemini-decision-1", "gemini-3-flash", "gemini-embedding-001"}
+		h := providerHandlerForTest(provider, []schemas.Key{{ID: "key-a"}}, models, models)
+		if provider != schemas.Gemini {
+			config := h.inMemoryStore.Providers[provider]
+			config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: &schemas.AllowedRequests{ListModels: true, Decision: true}}
+			h.inMemoryStore.Providers[provider] = config
+		}
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod("GET")
+		ctx.Request.SetRequestURI("/api/models?provider=" + string(provider) + "&decisions=true&limit=10")
+		h.listModels(ctx)
+
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", provider, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		}
+		var resp ListModelsResponse
+		if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		names := make([]string, 0, len(resp.Models))
+		for _, model := range resp.Models {
+			names = append(names, model.Name)
+		}
+		if want := []string{"gemini-decision-1"}; !slices.Equal(names, want) {
+			t.Fatalf("%s: expected %v, got %v", provider, want, names)
+		}
 	}
 }
 
@@ -1840,6 +2033,13 @@ func TestListModels_DecisionsAzureListsDecisionModels(t *testing.T) {
 	catalog := modelCatalogForPricingJSON(t, []byte(`{"azure/gpt-4o": {"provider":"azure","mode":"chat"}}`))
 	catalog.SetKeyConfigForProvider(schemas.Azure, []schemas.Key{key})
 	h.inMemoryStore.ModelCatalog = catalog
+
+	if !h.inMemoryStore.SupportsClassifierScore(schemas.Azure, "Microsoft-Decision-1") {
+		t.Error("Microsoft decision model alias must be eligible for the ten-level severity rubric")
+	}
+	if !h.inMemoryStore.SupportsClassifierScore(schemas.Azure, "gpt-6-luna") {
+		t.Error("Azure's OpenAI decision route must remain eligible")
+	}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
@@ -2932,7 +3132,7 @@ func TestParseVKValueFromRequest(t *testing.T) {
 // express what the caller may reach rather than a copy of the key's rows.
 func accessForProviderPermits(permits ...schemas.ProviderPermit) schemas.Access {
 	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, permits, nil)
-	return grant.NewAccess([]schemas.Permit{permit}, nil, "", nil)
+	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
 
 // accessAllowingAllProviders builds the access a caller permitted every provider carries, the way
@@ -2942,7 +3142,7 @@ func accessAllowingAllProviders(configured []string, permits ...schemas.Provider
 	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false,
 		governanceplugin.AppendAllProviderPermits(permits, configured), nil,
 		grant.WithAllowAllProviders(true))
-	return grant.NewAccess([]schemas.Permit{permit}, nil, "", nil)
+	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
 
 // A caller permitted every provider is listed every provider, including ones it holds no provider
@@ -3367,7 +3567,7 @@ func TestListModels_UnfilteredListingSkipsCallerAccess(t *testing.T) {
 
 	sessionAccess := func(permits ...schemas.ProviderPermit) schemas.Access {
 		permit := grant.NewPermit(grant.PermitAccessProfile, "profile-test", "Test Profile", true, false, permits, nil)
-		return grant.NewAccess([]schemas.Permit{permit}, nil, "", nil)
+		return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 	}
 	signedIn := func(ctx *fasthttp.RequestCtx) {
 		ctx.SetUserValue(schemas.BifrostContextKeyAuthCredential, grant.NewCredential(grant.CredentialSessionToken, "session-token"))
@@ -3955,5 +4155,37 @@ func TestDatasheetOverrideHandlers_RejectInvalidBodies(t *testing.T) {
 	h.getDatasheetEntry(missing)
 	if missing.Response.StatusCode() != fasthttp.StatusNotFound {
 		t.Fatalf("entry for unknown model: %d, want 404", missing.Response.StatusCode())
+	}
+}
+
+func TestListModelsClassifierScore(t *testing.T) {
+	SetLogger(&mockLogger{})
+	names := []string{"gpt-4o", "embed"}
+	h := providerHandlerForTest(schemas.OpenAI, []schemas.Key{{ID: "key-a"}}, names, names)
+	h.inMemoryStore.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{"openai/embed":{"provider":"openai","mode":"embedding"},"openai/gpt-4o":{"provider":"openai","mode":"chat"}}`))
+	for _, tc := range []struct {
+		query  string
+		names  []string
+		custom bool
+	}{
+		{"", []string{"gpt-4o"}, false}, {"embed", nil, false}, {"my-deployment", nil, true},
+	} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/api/models?provider=openai&classifier_score=true&query=" + tc.query)
+		h.listModels(ctx)
+		var got struct {
+			Models []ModelResponse
+			Custom bool `json:"classifier_score_supported"`
+		}
+		if err := json.Unmarshal(ctx.Response.Body(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var models []string
+		for _, m := range got.Models {
+			models = append(models, m.Name)
+		}
+		if !slices.Equal(models, tc.names) || got.Custom != tc.custom {
+			t.Errorf("query %q: models %v, custom %v; want %v, %v", tc.query, models, got.Custom, tc.names, tc.custom)
+		}
 	}
 }

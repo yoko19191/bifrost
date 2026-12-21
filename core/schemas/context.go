@@ -18,7 +18,8 @@ var NoDeadline time.Time
 // assert the type before indexing: SetValue/ClearValue/GetAndSetValue accept any,
 // and indexing a map with a non-comparable key (slice, map, func) would panic.
 var reservedKeys = map[BifrostContextKey]struct{}{
-	BifrostContextKeyStreamUsageProvisional:      {},
+	BifrostContextKeyStreamUsageProvisional:  {},
+	BifrostContextKeyProcessingRegion:        {},
 	BifrostContextKeyVirtualKey:              {},
 	BifrostContextKeyAPIKeyName:              {},
 	BifrostContextKeyAPIKeyID:                {},
@@ -39,6 +40,9 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyURLPath:                 {},
 	BifrostContextKeyDeferTraceCompletion:    {},
 	BifrostContextKeyAttemptTrail:            {},
+	BifrostContextKeyThinkingDropBlockRetry:  {},
+	BifrostContextKeyThinkingDropBlockNoop:   {},
+	BifrostContextKeySafeguardsSent:          {},
 	BifrostContextKeyStreamGated:             {},
 	BifrostContextKeyStreamAttemptAbort:      {},
 	BifrostContextKeyStreamCommitWatch:       {},
@@ -46,6 +50,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyMCPCallerCapabilities:   {},
 	BifrostContextKeyMCPInputResumption:      {},
 	BifrostContextKeyMCPRoundTripID:          {},
+	BifrostContextKeyMCPProgressReporter:     {},
 	BifrostContextKeyMCPRequestedToolName:    {},
 	BifrostContextKeyMCPToolUIResourceURI:    {},
 	BifrostContextKeyMCPToolAppOnly:          {},
@@ -66,6 +71,8 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyMCPAgentServedRoute:     {},
 	BifrostContextKeyMCPInstructionsText:     {},
 	BifrostContextKeyClientIP:                {},
+
+	BifrostContextKeyPassthroughModelListFilter: {},
 }
 
 // isReservedKey reports whether key is a reserved context key whose writes are
@@ -105,6 +112,7 @@ type BifrostContext struct {
 	done                  chan struct{}
 	doneOnce              sync.Once
 	err                   error
+	clientDisconnectProbe func() bool // HTTP transport only, guarded by errMu and released on cancellation
 	errMu                 sync.RWMutex
 	userValues            map[any]any
 	realtimeTurnKeys      map[any]struct{} // opt-in keys copied from HTTP setup into a realtime or Live session
@@ -374,6 +382,7 @@ func (bc *BifrostContext) cancel(err error) {
 	bc.doneOnce.Do(func() {
 		bc.errMu.Lock()
 		bc.err = err
+		bc.clientDisconnectProbe = nil
 		bc.errMu.Unlock()
 		close(bc.done)
 	})

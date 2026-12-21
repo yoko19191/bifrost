@@ -5,6 +5,30 @@ import { expect, test } from '../../core/fixtures/base.fixture'
 const { defaultBrowserType: _, ...pixel7 } = devices['Pixel 7']
 test.use(pixel7)
 
+// The log pages swap their header for onboarding until a log exists. These are layout checks,
+// so report the lists as non-empty whatever the worker's store holds.
+test.beforeEach(async ({ page }) => {
+  await page.route(
+    (url) => ['/api/logs', '/api/mcp-logs', '/api/relay-logs', '/api/agents/history'].includes(url.pathname),
+    async (route) => {
+      if (route.request().method() !== 'GET') return route.continue()
+      const response = await route.fetch()
+      const body = await response.json()
+      if (new URL(route.request().url()).pathname === '/api/agents/history') {
+        body.pagination = { ...body.pagination, total_count: Math.max(1, body.pagination?.total_count ?? 0) }
+      } else {
+        body.has_logs = true
+      }
+      await route.fulfill({ response, json: body })
+    },
+  )
+})
+
+// A list request can still be in flight when a test ends; drop it instead of failing the test.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+})
+
 const mobileRoutes = [
   { name: 'dashboard', path: '/workspace/dashboard' },
   { name: 'logs', path: '/workspace/logs' },
@@ -93,6 +117,30 @@ test.describe('Mobile reachability', () => {
         .toBe(true)
     }
   })
+
+  // Below lg the header, metric strip and volume chart fill a phone screen, so the page itself must
+  // scroll and the table must keep a usable height instead of shrinking to a sliver under them.
+  for (const scope of [
+    { name: 'logs', path: '/workspace/logs' },
+    { name: 'mcp logs', path: '/workspace/mcp-logs' },
+    { name: 'relay logs', path: '/workspace/relay-logs' },
+  ]) {
+    test(`${scope.name} page scrolls down to a usable table`, async ({ page }) => {
+      await page.goto(scope.path)
+      const header = page.locator('thead').first()
+      const pagination = page.getByTestId('pagination')
+      await expect(header).toBeAttached()
+      await expect(pagination).toBeAttached()
+
+      const top = (l: typeof header) => l.evaluate((el) => el.getBoundingClientRect().top)
+      await expect
+        .poll(async () => (await top(pagination)) - (await top(header)), { message: `${scope.name}: the table is squeezed below a usable height` })
+        .toBeGreaterThanOrEqual(300)
+
+      await pagination.scrollIntoViewIfNeeded()
+      await expect(pagination, `${scope.name}: the pagination row cannot be scrolled into view`).toBeInViewport()
+    })
+  }
 
   // Below the @4xl container breakpoint the header wraps: buttons, then search on its own row,
   // then the date picker.

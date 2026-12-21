@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/core/toolsearch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -301,7 +302,7 @@ func TestApplyInjectedTools_CustomChoiceForReplacedToolPinsInjectedFunction(t *t
 	require.NotNil(t, set)
 
 	chat := applyInjectedToolsChat(&schemas.BifrostChatRequest{Params: &schemas.ChatParameters{
-		Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeCustom, Name: "apply_patch", Custom: &schemas.ChatToolCustom{}}},
+		Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "apply_patch"}}},
 		ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
 			Type: schemas.ChatToolChoiceTypeCustom, Custom: &schemas.ChatToolChoiceCustom{Name: "apply_patch"},
 		}},
@@ -627,10 +628,14 @@ func TestRunInjectedResponsesLoop_ExecutesInjectedCalls(t *testing.T) {
 	set := testInjectedSet(t)
 	var sent []*schemas.BifrostResponsesRequest
 	scripted := []*schemas.BifrostResponsesResponse{
-		{Output: []schemas.ResponsesMessage{responsesText("Searching."), responsesFunctionCall("c1", "web_search"), responsesFunctionCall("c2", "get_weather")},
-			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 1, TotalTokens: 11}},
-		{Output: []schemas.ResponsesMessage{responsesText("Sunny.")},
-			Usage: &schemas.ResponsesResponseUsage{InputTokens: 20, OutputTokens: 2, TotalTokens: 22}},
+		{
+			Output: []schemas.ResponsesMessage{responsesText("Searching."), responsesFunctionCall("c1", "web_search"), responsesFunctionCall("c2", "get_weather")},
+			Usage:  &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 1, TotalTokens: 11},
+		},
+		{
+			Output: []schemas.ResponsesMessage{responsesText("Sunny.")},
+			Usage:  &schemas.ResponsesResponseUsage{InputTokens: 20, OutputTokens: 2, TotalTokens: 22},
+		},
 	}
 	dispatch := func(req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		sent = append(sent, req)
@@ -664,10 +669,14 @@ func TestRunInjectedResponsesLoop_KeepsAdvisorIterations(t *testing.T) {
 		return []schemas.ResponsesResponseUsage{{Type: schemas.Ptr("advisor_message"), Model: schemas.Ptr("claude-opus-4-8"), InputTokens: input, OutputTokens: 1}}
 	}
 	scripted := []*schemas.BifrostResponsesResponse{
-		{Output: []schemas.ResponsesMessage{responsesFunctionCall("c1", "web_search")},
-			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 1, TotalTokens: 11, Iterations: advisorPass(100)}},
-		{Output: []schemas.ResponsesMessage{responsesText("Sunny.")},
-			Usage: &schemas.ResponsesResponseUsage{InputTokens: 20, OutputTokens: 2, TotalTokens: 22, Iterations: advisorPass(200)}},
+		{
+			Output: []schemas.ResponsesMessage{responsesFunctionCall("c1", "web_search")},
+			Usage:  &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 1, TotalTokens: 11, Iterations: advisorPass(100)},
+		},
+		{
+			Output: []schemas.ResponsesMessage{responsesText("Sunny.")},
+			Usage:  &schemas.ResponsesResponseUsage{InputTokens: 20, OutputTokens: 2, TotalTokens: 22, Iterations: advisorPass(200)},
+		},
 	}
 	dispatch := func(*schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		resp := scripted[0]
@@ -1035,6 +1044,30 @@ func TestWithGatewayToolSearch(t *testing.T) {
 	assert.Same(t, mcp, combined)
 	assert.Len(t, combined.tools, 2)
 	assert.Equal(t, 7, combined.maxDepth, "the configured agent depth is kept")
+}
+
+// GPT-6 on Vertex has no tool search of its own, so its deferred tools are held back by the
+// gateway search: the first request carries the eager tools and the gateway search, never the
+// deferred tool.
+func TestWithGatewayToolSearch_VertexOpenAIPublisher(t *testing.T) {
+	req := deferredToolsResponsesRequest(schemas.Vertex, "gpt-6.2-sol")
+	set := withGatewayToolSearch(nil, req, schemas.Vertex, "gpt-6.2-sol")
+	require.NotNil(t, set)
+	require.NotNil(t, set.search)
+
+	first := applyInjectedToolsResponses(req.ResponsesRequest, set)
+	var names []string
+	for _, tool := range first.Params.Tools {
+		if tool.Name != nil {
+			names = append(names, *tool.Name)
+		} else {
+			names = append(names, string(tool.Type))
+		}
+		assert.Nil(t, tool.DeferLoading, "no tool reaches Vertex marked deferred")
+	}
+	assert.NotContains(t, names, "get_weather", "the deferred tool is held back")
+	assert.Contains(t, names, "lookup_city")
+	assert.Contains(t, names, toolsearch.ToolName)
 }
 
 // The loop loads what the search found into the next turn, and the caller sees one

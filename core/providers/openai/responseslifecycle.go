@@ -61,6 +61,73 @@ func buildResponsesInputItemsQuery(req *schemas.BifrostResponsesInputItemsReques
 	return v.Encode()
 }
 
+func backgroundRun(resp *schemas.BifrostResponsesResponse, created bool) *schemas.BifrostPassthroughJob {
+	if resp == nil || resp.ID == nil || *resp.ID == "" || resp.Background == nil || !*resp.Background {
+		return nil
+	}
+	status := ""
+	if resp.Status != nil {
+		status = *resp.Status
+	}
+	run := &schemas.BifrostPassthroughJob{
+		ID:       *resp.ID,
+		Status:   status,
+		Terminal: status != "queued" && status != "in_progress",
+		Created:  created,
+		PollPath: "/v1/responses/" + *resp.ID,
+	}
+	if created {
+		run.ToolContext = resp.ToolContext
+	}
+	if run.Terminal {
+		run.ToolCalls = schemas.ContainerToolCalls(resp.Output)
+		run.CreatedAt = int64(resp.CreatedAt)
+	}
+	if resp.Usage != nil {
+		run.Usage = &schemas.BifrostPassthroughUsage{
+			LLMUsage:     resp.Usage.ToBifrostLLMUsage(),
+			ServiceTier:  resp.ServiceTier,
+			Speed:        resp.Speed,
+			InferenceGeo: resp.InferenceGeo,
+		}
+	}
+	return run
+}
+
+func settlesInteractionRuns(ctx *schemas.BifrostContext) bool {
+	on, _ := ctx.Value(schemas.BifrostContextKeyJobAccounting).(bool)
+	return on
+}
+
+func reportBackgroundCreate(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) {
+	run := backgroundRun(resp, true)
+	if run == nil || run.Terminal {
+		return
+	}
+	resp.ProviderJob = run
+	if settlesInteractionRuns(ctx) {
+		resp.Usage = nil
+	}
+}
+
+// backgroundStreamReporter reads background from the stream's response, so a raw-body request is covered too.
+func backgroundStreamReporter(ctx *schemas.BifrostContext) func(*schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+	if !settlesInteractionRuns(ctx) {
+		return nil
+	}
+	reported := false
+	return func(chunk *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		if reported || chunk.Response == nil {
+			return chunk
+		}
+		if run := backgroundRun(chunk.Response, true); run != nil && !run.Terminal {
+			ctx.SetValue(schemas.BifrostContextKeyStreamProviderJob, run)
+			reported = true
+		}
+		return chunk
+	}
+}
+
 // executeResponsesLifecycleUnary performs a unary HTTP call for Responses lifecycle endpoints.
 func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 	ctx *schemas.BifrostContext,
@@ -71,11 +138,33 @@ func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 	key schemas.Key,
 	body []byte,
 ) ([]byte, int64, map[string]string, *schemas.BifrostError) {
-	effectiveBody := body
 	fullURL := provider.buildRequestURL(ctx, relativePath, requestType)
 	if rawQuery != "" {
 		fullURL = fullURL + "?" + rawQuery
 	}
+	return doResponsesLifecycleUnary(ctx, provider.client, method, fullURL, BearerAuthHeader(key), provider.networkConfig.ExtraHeaders, body,
+		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
+		provider.GetProviderKey(), nil, provider.logger)
+}
+
+// doResponsesLifecycleUnary performs a unary call to a Responses lifecycle URL and returns the
+// response body. customErrorConverter parses a non-200 reply; nil uses ParseOpenAIError.
+func doResponsesLifecycleUnary(
+	ctx *schemas.BifrostContext,
+	client *fasthttp.Client,
+	method string,
+	fullURL string,
+	authHeader map[string]string,
+	extraHeaders map[string]schemas.SecretVar,
+	body []byte,
+	sendBackRawRequest bool,
+	sendBackRawResponse bool,
+	providerName schemas.ModelProvider,
+	customErrorConverter ErrorConverter,
+	logger schemas.Logger,
+) ([]byte, int64, map[string]string, *schemas.BifrostError) {
+	effectiveBody := body
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -90,8 +179,7 @@ func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 	// Lifecycle JSON is always consumed in-process (no transport streaming). Skip
 	// PrepareResponseStreaming so large-response threshold mode never leaves the body
 	// on a stream-only path that finalizeOpenAIResponse would treat as unsupported here.
-	activeClient := provider.client
-	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+	providerUtils.SetExtraHeaders(ctx, req, extraHeaders, nil)
 
 	req.SetRequestURI(fullURL)
 	req.Header.SetMethod(method)
@@ -103,14 +191,11 @@ func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 		req.SetBody(effectiveBody)
 	}
 
-	if key.Value.GetValue() != "" {
-		req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
+	for k, v := range authHeader {
+		req.Header.Set(k, v)
 	}
 
-	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
-	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
-
-	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, activeClient, req, resp)
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, client, req, resp)
 	defer wait()
 	if bifrostErr != nil {
 		return nil, 0, nil, providerUtils.EnrichError(ctx, bifrostErr, effectiveBody, nil, sendBackRawRequest, sendBackRawResponse)
@@ -121,10 +206,14 @@ func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
-		return nil, 0, providerResponseHeaders, providerUtils.EnrichError(ctx, ParseOpenAIError(resp), effectiveBody, resp.Body(), sendBackRawRequest, sendBackRawResponse)
+		parseError := ParseOpenAIError
+		if customErrorConverter != nil {
+			parseError = customErrorConverter
+		}
+		return nil, 0, providerResponseHeaders, providerUtils.EnrichError(ctx, parseError(resp), effectiveBody, resp.Body(), sendBackRawRequest, sendBackRawResponse)
 	}
 
-	bodyBytes, lpResult, finalErr := finalizeOpenAIResponse(ctx, resp, latency, provider.GetProviderKey(), provider.logger)
+	bodyBytes, lpResult, finalErr := finalizeOpenAIResponse(ctx, resp, latency, providerName, logger)
 	respOwned = false
 	if finalErr != nil {
 		return nil, 0, providerResponseHeaders, providerUtils.EnrichError(ctx, finalErr, effectiveBody, nil, sendBackRawRequest, sendBackRawResponse)
@@ -156,23 +245,51 @@ func (provider *OpenAIProvider) ResponsesRetrieve(ctx *schemas.BifrostContext, k
 		return nil, idErr
 	}
 
-	path := "/v1/responses/" + escapedResponseID
-	bodyBytes, latencyMs, headers, bifrostErr := provider.executeResponsesLifecycleUnary(
-		ctx, http.MethodGet, path, schemas.ResponsesRetrieveRequest, buildResponsesRetrieveQuery(req), key, nil)
+	fullURL := provider.buildRequestURL(ctx, "/v1/responses/"+escapedResponseID, schemas.ResponsesRetrieveRequest)
+	if rawQuery := buildResponsesRetrieveQuery(req); rawQuery != "" {
+		fullURL = fullURL + "?" + rawQuery
+	}
+	response, bifrostErr := HandleOpenAIResponsesRetrieveRequest(ctx, provider.client, fullURL, BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
+		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
+		provider.GetProviderKey(), nil, provider.logger)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if settlesInteractionRuns(ctx) {
+		response.ProviderJob = backgroundRun(response, false)
+	}
+	return response, nil
+}
+
+// HandleOpenAIResponsesRetrieveRequest fetches a stored response with GET fullURL, which
+// carries any query string. customErrorConverter parses a non-200 reply; nil uses ParseOpenAIError.
+func HandleOpenAIResponsesRetrieveRequest(
+	ctx *schemas.BifrostContext,
+	client *fasthttp.Client,
+	fullURL string,
+	authHeader map[string]string,
+	extraHeaders map[string]schemas.SecretVar,
+	sendBackRawRequest bool,
+	sendBackRawResponse bool,
+	providerName schemas.ModelProvider,
+	customErrorConverter ErrorConverter,
+	logger schemas.Logger,
+) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	bodyBytes, latencyMs, headers, bifrostErr := doResponsesLifecycleUnary(ctx, client, http.MethodGet, fullURL, authHeader, extraHeaders, nil,
+		sendBackRawRequest, sendBackRawResponse, providerName, customErrorConverter, logger)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
 
 	response := &schemas.BifrostResponsesResponse{}
-	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
-	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 	_, rawResponse, err := providerUtils.HandleProviderResponseCtx(ctx, bodyBytes, response, nil, sendBackRawRequest, sendBackRawResponse)
 	if err != nil {
 		return nil, providerUtils.EnrichError(ctx, err, nil, bodyBytes, sendBackRawRequest, sendBackRawResponse)
 	}
 	response.ExtraFields.Latency = latencyMs
 	response.ExtraFields.ProviderResponseHeaders = headers
-	response.ExtraFields.Provider = provider.GetProviderKey()
+	response.ExtraFields.Provider = providerName
 	if sendBackRawResponse {
 		response.ExtraFields.RawResponse = rawResponse
 	}
@@ -400,23 +517,42 @@ func (provider *OpenAIProvider) ResponsesDelete(ctx *schemas.BifrostContext, key
 		return nil, idErr
 	}
 
-	path := "/v1/responses/" + escapedResponseID
-	bodyBytes, latencyMs, headers, bifrostErr := provider.executeResponsesLifecycleUnary(
-		ctx, http.MethodDelete, path, schemas.ResponsesDeleteRequest, "", key, nil)
+	return HandleOpenAIResponsesDeleteRequest(ctx, provider.client,
+		provider.buildRequestURL(ctx, "/v1/responses/"+escapedResponseID, schemas.ResponsesDeleteRequest),
+		BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
+		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
+		provider.GetProviderKey(), nil, provider.logger)
+}
+
+// HandleOpenAIResponsesDeleteRequest deletes a stored response with DELETE fullURL.
+// customErrorConverter parses a non-200 reply; nil uses ParseOpenAIError.
+func HandleOpenAIResponsesDeleteRequest(
+	ctx *schemas.BifrostContext,
+	client *fasthttp.Client,
+	fullURL string,
+	authHeader map[string]string,
+	extraHeaders map[string]schemas.SecretVar,
+	sendBackRawRequest bool,
+	sendBackRawResponse bool,
+	providerName schemas.ModelProvider,
+	customErrorConverter ErrorConverter,
+	logger schemas.Logger,
+) (*schemas.BifrostResponsesDeleteResponse, *schemas.BifrostError) {
+	bodyBytes, latencyMs, headers, bifrostErr := doResponsesLifecycleUnary(ctx, client, http.MethodDelete, fullURL, authHeader, extraHeaders, nil,
+		sendBackRawRequest, sendBackRawResponse, providerName, customErrorConverter, logger)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
 
 	response := &schemas.BifrostResponsesDeleteResponse{}
-	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
-	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 	_, rawResponse, err := providerUtils.HandleProviderResponse(bodyBytes, response, nil, sendBackRawRequest, sendBackRawResponse)
 	if err != nil {
 		return nil, providerUtils.EnrichError(ctx, err, nil, bodyBytes, sendBackRawRequest, sendBackRawResponse)
 	}
 	response.ExtraFields.Latency = latencyMs
 	response.ExtraFields.ProviderResponseHeaders = headers
-	response.ExtraFields.Provider = provider.GetProviderKey()
+	response.ExtraFields.Provider = providerName
 	if sendBackRawResponse {
 		response.ExtraFields.RawResponse = rawResponse
 	}
@@ -463,6 +599,9 @@ func (provider *OpenAIProvider) ResponsesCancel(ctx *schemas.BifrostContext, key
 	}
 	if sendBackRawResponse {
 		response.ExtraFields.RawResponse = rawResponse
+	}
+	if settlesInteractionRuns(ctx) {
+		response.ProviderJob = backgroundRun(response, false)
 	}
 	return response, nil
 }

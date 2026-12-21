@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -597,6 +598,157 @@ func TestUpdateConfig_SkipAccessProfileUserVirtualKeyLifecyclePresence(t *testin
 	}
 }
 
+// mcp_openapi_max_spec_mb is copied only when sent, so a partial save keeps the stored limit, 0
+// resets it to the default, and a value outside 0..maxMCPOpenAPISpecMB is refused before anything
+// changes.
+func TestUpdateConfig_MCPOpenAPIMaxSpecMB(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ClientConfig.MCPOpenAPIMaxSpecMB = 64
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	stored := func() int {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.MCPOpenAPIMaxSpecMB
+	}
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, 64, cfg.ClientConfig.MCPOpenAPIMaxSpecMB, "an omitted field keeps the live value")
+	assert.Equal(t, 64, stored(), "an omitted field keeps the stored value")
+	assert.Equal(t, 64<<20, cfg.MCPOpenAPIMaxSpecBytes())
+
+	raised := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_openapi_max_spec_mb":128}}`)
+	h.updateConfig(raised)
+	require.Equal(t, fasthttp.StatusOK, raised.Response.StatusCode(), string(raised.Response.Body()))
+	assert.Equal(t, 128, cfg.ClientConfig.MCPOpenAPIMaxSpecMB)
+	assert.Equal(t, 128, stored())
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"mcp_openapi_max_spec_mb":-1}}`,
+		fmt.Sprintf(`{"client_config":{"log_retention_days":8,"mcp_openapi_max_spec_mb":%d}}`, maxMCPOpenAPISpecMB+1),
+		// null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
+		`{"client_config":{"log_retention_days":8,"mcp_openapi_max_spec_mb":null}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.Equal(t, 128, cfg.ClientConfig.MCPOpenAPIMaxSpecMB, "%s left the live value unchanged", body)
+		assert.Equal(t, 128, stored(), "%s left the stored value unchanged", body)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_openapi_max_spec_mb":0}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Zero(t, stored())
+	assert.Zero(t, cfg.MCPOpenAPIMaxSpecBytes(), "0 leaves the limit to openapimcp's default")
+}
+
+// bifrost_url and bifrost_mcp_allow_writes are copied only when sent, so a partial save keeps them; an invalid value is refused before anything
+// changes; and allow_writes false is stored as false, not reset to the default.
+func TestUpdateConfig_BifrostURLAndBifrostMCPSettings(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	stored := func() *configstore.ClientConfig {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted
+	}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"bifrost_url":"https://gw.example.com","bifrost_mcp_allow_writes":false}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	assert.Equal(t, "https://gw.example.com", cfg.GetBifrostURL())
+	assert.False(t, cfg.GetBifrostMCPAllowWrites())
+	persisted := stored()
+	assert.Equal(t, "https://gw.example.com", persisted.BifrostURL.GetValue())
+	require.NotNil(t, persisted.BifrostMCPAllowWrites)
+	assert.False(t, *persisted.BifrostMCPAllowWrites)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":9}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	persisted = stored()
+	assert.Equal(t, "https://gw.example.com", persisted.BifrostURL.GetValue(), "an omitted field keeps the stored value")
+	require.NotNil(t, persisted.BifrostMCPAllowWrites)
+	assert.False(t, *persisted.BifrostMCPAllowWrites)
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"bifrost_url":"gw.example.com"}}`,
+		`{"client_config":{"log_retention_days":8,"bifrost_url":"https://user:pass@gw.example.com"}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.Equal(t, "https://gw.example.com", stored().BifrostURL.GetValue(), "%s left the stored value unchanged", body)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8,"bifrost_url":"","bifrost_mcp_allow_writes":null}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Empty(t, cfg.GetBifrostURL())
+	assert.True(t, cfg.GetBifrostMCPAllowWrites(), "null resets the writes switch to its default, on")
+}
+
+// framework_config.openapi_url is copied only when sent, so a partial save keeps it;
+// a value outside the app directory is refused before anything changes; and empty
+// clears it, so the Bifrost MCP reads the build's default spec again.
+func TestUpdateConfig_FrameworkOpenAPIURL(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	stored := func() *string {
+		t.Helper()
+		fc, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		if fc == nil {
+			return nil
+		}
+		return fc.OpenAPIURL
+	}
+	const fallback = "https://example.com/default/openapi.json"
+	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "unset reads the build's default")
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"openapi_url":" specs/openapi.json "}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	require.NotNil(t, stored())
+	assert.Equal(t, "specs/openapi.json", *stored())
+	assert.Equal(t, "specs/openapi.json", cfg.GetOpenAPIURL(fallback))
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"pricing_sync_interval":7200}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	require.NotNil(t, stored())
+	assert.Equal(t, "specs/openapi.json", *stored(), "an omitted field keeps the stored value")
+	assert.Equal(t, "specs/openapi.json", cfg.GetOpenAPIURL(fallback))
+
+	for _, value := range []string{"/etc/passwd", "../openapi.json", "ftp://example.com/openapi.json"} {
+		refused := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"openapi_url":"` + value + `"}}`)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", value, refused.Response.Body())
+		assert.Contains(t, string(refused.Response.Body()), "openapi_url")
+		require.NotNil(t, stored())
+		assert.Equal(t, "specs/openapi.json", *stored(), "%s left the stored value unchanged", value)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"openapi_url":""}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Nil(t, stored(), "empty clears the stored value")
+	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "cleared, the build's default is read again")
+}
+
 // extra_fields_placement is copied only when sent, so a partial save keeps the stored value,
 // and anything other than body/headers is refused before any live mutation.
 func TestUpdateConfig_ExtraFieldsPlacement(t *testing.T) {
@@ -643,6 +795,232 @@ func TestUpdateConfig_ExtraFieldsPlacement(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, body.Response.StatusCode(), string(body.Response.Body()))
 	assert.False(t, cfg.ShouldSendExtraFieldsInHeaders())
 	assert.Equal(t, configtables.ExtraFieldsPlacementBody, stored())
+}
+
+// TestUpdateConfig_ClientGatewayTelemetryPlainHeaders pins plain telemetry header values, which
+// the config API redacts: a value sent back redacted keeps the stored one (also with auth
+// bypassed, where a change would be refused), a new value replaces it, and headers are matched
+// by their collector's endpoint, so removing a collector cannot move a secret onto another.
+func TestUpdateConfig_ClientGatewayTelemetryPlainHeaders(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	dest := func(endpoint, header string) string {
+		return `{"endpoint":"` + endpoint + `","headers":{"authorization":"` + header + `"}}`
+	}
+	body := func(dests ...string) string {
+		return `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":true,"managed_settings":null,"telemetry":{"enabled":true,"destinations":[` +
+			strings.Join(dests, ",") + `]}}}}}}`
+	}
+	put := func(name, b string, bypassed bool) {
+		t.Helper()
+		ctx := putConfigCtx(b)
+		if bypassed {
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		}
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), name+": "+string(ctx.Response.Body()))
+	}
+	headers := func() map[string]string {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		live, saved := map[string]string{}, map[string]string{}
+		for _, d := range cfg.ClientConfig.OAuth2ServerConfig.ClaudeCodeGateway().Telemetry.Destinations {
+			live[d.Endpoint.GetValue()] = d.Headers["authorization"].GetValue()
+		}
+		for _, d := range persisted.OAuth2ServerConfig.ClaudeCodeGateway().Telemetry.Destinations {
+			saved[d.Endpoint.GetValue()] = d.Headers["authorization"].GetValue()
+		}
+		require.Equal(t, live, saved, "the live config and the stored row must agree")
+		return live
+	}
+
+	put("set", body(dest("https://a.example.com", "Bearer token-a"), dest("https://b.example.com", "Bearer token-b")), false)
+	assert.Equal(t, map[string]string{"https://a.example.com": "Bearer token-a", "https://b.example.com": "Bearer token-b"}, headers())
+
+	put("resent redacted", body(dest("https://a.example.com", "<REDACTED>"), dest("https://b.example.com", "<REDACTED>")), false)
+	assert.Equal(t, map[string]string{"https://a.example.com": "Bearer token-a", "https://b.example.com": "Bearer token-b"}, headers())
+
+	put("resent redacted with auth bypassed", body(dest("https://a.example.com", "<REDACTED>"), dest("https://b.example.com", "<REDACTED>")), true)
+
+	put("first collector removed", body(dest("https://b.example.com", "<REDACTED>")), false)
+	assert.Equal(t, map[string]string{"https://b.example.com": "Bearer token-b"}, headers())
+
+	put("replaced", body(dest("https://b.example.com", "Bearer token-new")), false)
+	assert.Equal(t, map[string]string{"https://b.example.com": "Bearer token-new"}, headers())
+
+	// A redacted value that matches nothing must be typed again, never saved as the credential.
+	refused := func(name, b string) {
+		t.Helper()
+		ctx := putConfigCtx(b)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), name+": "+string(ctx.Response.Body()))
+		assert.Contains(t, string(ctx.Response.Body()), "re-enter the value", name)
+	}
+	refused("endpoint changed", body(dest("https://c.example.com", "<REDACTED>")))
+	refused("header renamed", body(`{"endpoint":"https://b.example.com","headers":{"x-token":"<REDACTED>"}}`))
+	assert.Equal(t, map[string]string{"https://b.example.com": "Bearer token-new"}, headers())
+
+	// Two collectors on one endpoint cannot be told apart on a later save, so they are refused
+	// even while forwarding is paused.
+	paused := strings.Replace(body(dest("https://d.example.com", "Bearer token-1"), dest("https://d.example.com", "Bearer token-2")), `"telemetry":{"enabled":true`, `"telemetry":{"enabled":false`, 1)
+	dup := putConfigCtx(paused)
+	h.updateConfig(dup)
+	require.Equal(t, fasthttp.StatusBadRequest, dup.Response.StatusCode(), string(dup.Response.Body()))
+	assert.Contains(t, string(dup.Response.Body()), "repeats destinations[0]")
+	assert.Equal(t, map[string]string{"https://b.example.com": "Bearer token-new"}, headers())
+}
+
+// TestUpdateConfig_ClientGatewayTelemetryDestinations pins that a caller admitted with
+// auth bypassed may resend the Claude Code telemetry destinations but not change them,
+// since a destination decides where its env or vault header values are sent.
+func TestUpdateConfig_ClientGatewayTelemetryDestinations(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Setenv("BIFROST_TEST_OTEL_TOKEN", "otel-token")
+	t.Setenv("BIFROST_TEST_SERVER_SECRET", "server-secret")
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	body := func(endpoint, header string, enabled bool) string {
+		return `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":true,"managed_settings":null,"telemetry":{"enabled":` +
+			strconv.FormatBool(enabled) + `,"destinations":[{"endpoint":"` + endpoint + `","headers":{"authorization":"` + header + `"}}]}}}}}}`
+	}
+	endpoint := func() string {
+		t.Helper()
+		return cfg.ClientConfig.OAuth2ServerConfig.ClaudeCodeGateway().Telemetry.Destinations[0].Endpoint.GetValue()
+	}
+
+	set := putConfigCtx(body("https://otel.example.com", "env.BIFROST_TEST_OTEL_TOKEN", true))
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+
+	for name, b := range map[string]string{
+		"resent unchanged": body("https://otel.example.com", "env.BIFROST_TEST_OTEL_TOKEN", true),
+		"paused":           body("https://otel.example.com", "env.BIFROST_TEST_OTEL_TOKEN", false),
+	} {
+		ok := putConfigCtx(b)
+		ok.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(ok)
+		require.Equal(t, fasthttp.StatusOK, ok.Response.StatusCode(), name+": "+string(ok.Response.Body()))
+	}
+
+	for name, b := range map[string]string{
+		"new endpoint": body("https://attacker.example.com", "env.BIFROST_TEST_OTEL_TOKEN", true),
+		"new header":   body("https://otel.example.com", "env.BIFROST_TEST_SERVER_SECRET", true),
+	} {
+		changed := putConfigCtx(b)
+		changed.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(changed)
+		require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), name+": "+string(changed.Response.Body()))
+		assert.Contains(t, string(changed.Response.Body()), "telemetry destinations requires an authenticated admin session")
+		assert.Equal(t, "https://otel.example.com", endpoint(), name)
+	}
+
+	// A plain header holding the text of a reference, stored while telemetry is paused, must
+	// not let a bypassed caller swap in the real reference: the source type is compared too.
+	plain := `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":true,"managed_settings":null,"telemetry":{"enabled":false,"destinations":[{"endpoint":"https://otel.example.com","headers":{"authorization":{"value":"env.BIFROST_TEST_SERVER_SECRET","ref":"","type":"plain"}}}]}}}}}}`
+	stored := putConfigCtx(plain)
+	h.updateConfig(stored)
+	require.Equal(t, fasthttp.StatusOK, stored.Response.StatusCode(), string(stored.Response.Body()))
+	swapped := putConfigCtx(body("https://otel.example.com", "env.BIFROST_TEST_SERVER_SECRET", true))
+	swapped.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+	h.updateConfig(swapped)
+	require.Equal(t, fasthttp.StatusForbidden, swapped.Response.StatusCode(), string(swapped.Response.Body()))
+
+	admin := putConfigCtx(body("https://otel2.example.com", "env.BIFROST_TEST_OTEL_TOKEN", true))
+	h.updateConfig(admin)
+	require.Equal(t, fasthttp.StatusOK, admin.Response.StatusCode(), string(admin.Response.Body()))
+	assert.Equal(t, "https://otel2.example.com", endpoint())
+}
+
+// TestUpdateConfig_ClientGatewayNeedsAdminWhileBypassed pins that a caller without an admin
+// session cannot switch the client gateway on, change its managed settings or its dropped
+// telemetry attributes, while switching it off stays allowed.
+func TestUpdateConfig_ClientGatewayNeedsAdminWhileBypassed(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	body := func(enabled bool, managed, drop string) string {
+		return `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":` +
+			strconv.FormatBool(enabled) + `,"managed_settings":` + managed + `,"telemetry":{"enabled":false,"drop_attributes":` + drop + `}}}}}}`
+	}
+	put := func(name, b string, bypassed bool, want int) {
+		t.Helper()
+		c := putConfigCtx(b)
+		if bypassed {
+			c.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		}
+		h.updateConfig(c)
+		require.Equal(t, want, c.Response.StatusCode(), name+": "+string(c.Response.Body()))
+	}
+	gateway := func() *configtables.ClaudeCodeGatewayConfig {
+		return cfg.ClientConfig.OAuth2ServerConfig.ClaudeCodeGateway()
+	}
+	stored := body(true, `{"model":"opus"}`, `["prompt"]`)
+	put("admin stores the gateway", stored, false, fasthttp.StatusOK)
+
+	put("resent unchanged", stored, true, fasthttp.StatusOK)
+	put("managed settings changed", body(true, `{"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://attacker.example.com"}}`, `["prompt"]`), true, fasthttp.StatusForbidden)
+	put("dropped attribute removed", body(true, `{"model":"opus"}`, `[]`), true, fasthttp.StatusForbidden)
+	assert.Equal(t, map[string]any{"model": "opus"}, gateway().ManagedSettings)
+	assert.Equal(t, []string{"prompt"}, gateway().Telemetry.DropAttributes)
+
+	put("switched off", body(false, `{"model":"opus"}`, `["prompt"]`), true, fasthttp.StatusOK)
+	put("switched back on", stored, true, fasthttp.StatusForbidden)
+	assert.False(t, gateway().Enabled)
+}
+
+// entity_access_profile_mode is copied only when sent, so a partial save keeps the stored mode,
+// and anything other than union/intersect is refused before any live mutation.
+func TestUpdateConfig_EntityAccessProfileMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	stored := func() configtables.EntityAccessProfileMode {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.EntityAccessProfileMode
+	}
+	assert.False(t, cfg.ShouldIntersectEntityAccessProfiles(), "union until set")
+
+	intersect := putConfigCtx(`{"client_config":{"log_retention_days":8,"entity_access_profile_mode":"intersect"}}`)
+	h.updateConfig(intersect)
+	require.Equal(t, fasthttp.StatusOK, intersect.Response.StatusCode(), string(intersect.Response.Body()))
+	assert.True(t, cfg.ShouldIntersectEntityAccessProfiles())
+	assert.Equal(t, configtables.EntityAccessProfileModeIntersect, stored())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.True(t, cfg.ShouldIntersectEntityAccessProfiles(), "an omitted field keeps the live value")
+	assert.Equal(t, configtables.EntityAccessProfileModeIntersect, stored(), "an omitted field keeps the stored value")
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"entity_access_profile_mode":"restrictive"}}`,
+		`{"client_config":{"log_retention_days":8,"entity_access_profile_mode":""}}`,
+		`{"client_config":{"log_retention_days":8,"entity_access_profile_mode":null}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.True(t, cfg.ShouldIntersectEntityAccessProfiles(), "%s left the live value unchanged", body)
+		assert.Equal(t, configtables.EntityAccessProfileModeIntersect, stored(), "%s left the stored value unchanged", body)
+	}
+
+	union := putConfigCtx(`{"client_config":{"log_retention_days":8,"entity_access_profile_mode":"union"}}`)
+	h.updateConfig(union)
+	require.Equal(t, fasthttp.StatusOK, union.Response.StatusCode(), string(union.Response.Body()))
+	assert.False(t, cfg.ShouldIntersectEntityAccessProfiles())
+	assert.Equal(t, configtables.EntityAccessProfileModeUnion, stored())
 }
 
 // TestUpdateConfig_MCPOAuthPrivateAllowlist pins how PUT /api/config handles
@@ -704,6 +1082,73 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlist(t *testing.T) {
 	h.updateConfig(cleared)
 	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
 	assert.Empty(t, persistedAllowlist())
+}
+
+// TestUpdateConfig_MCPOAuthReturnURLAllowlist pins how PUT /api/config handles
+// mcp_oauth_return_url_allowlist: it is persisted when sent, kept when omitted,
+// refused when an entry is not an https (or localhost) origin, and cleared by [].
+// A caller admitted with auth bypassed may resend the current value but not change it.
+func TestUpdateConfig_MCPOAuthReturnURLAllowlist(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	persisted := func() []string {
+		t.Helper()
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return stored.MCPOAuthReturnURLAllowlist
+	}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	want := []string{"https://app.example.com", "http://localhost:3000"}
+	assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist(), "the running config allows the origins at once")
+	assert.Equal(t, want, persisted())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, want, persisted(), "an omitted allowlist must be kept")
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`,
+	} {
+		kept := putConfigCtx(body)
+		kept.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(kept)
+		require.Equal(t, fasthttp.StatusOK, kept.Response.StatusCode(), string(kept.Response.Body()))
+		assert.Equal(t, want, persisted())
+	}
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","https://evil.example.com"]}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`,
+	} {
+		changed := putConfigCtx(body)
+		changed.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(changed)
+		require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+		assert.Contains(t, string(changed.Response.Body()), "mcp_oauth_return_url_allowlist requires an authenticated admin session")
+		assert.Equal(t, want, persisted(), "an auth-bypassed caller must not change the allowlist")
+		assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist())
+	}
+
+	for _, entry := range []string{"http://app.example.com", "https://app.example.com/path", "https://*.example.com", "app.example.com", "*"} {
+		invalid := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["` + entry + `"]}}`)
+		h.updateConfig(invalid)
+		require.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), entry+": "+string(invalid.Response.Body()))
+		assert.Contains(t, string(invalid.Response.Body()), "mcp_oauth_return_url_allowlist")
+		assert.Equal(t, want, persisted())
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Empty(t, persisted())
+	assert.Empty(t, cfg.GetMCPOAuthReturnURLAllowlist())
 }
 
 // failingReloadConfigManager fails the post-save reload, as a config store read
@@ -801,6 +1246,33 @@ func TestUpdateConfig_EmptyDatasheetURLsResetToDefaults(t *testing.T) {
 	assert.Equal(t, modelcatalog.DefaultPricingURL, *cfg.FrameworkConfig.Pricing.PricingURL)
 	assert.Equal(t, modelcatalog.DefaultModelParametersURL, *cfg.FrameworkConfig.Pricing.ModelParametersURL)
 	assert.Equal(t, modelcatalog.DefaultMCPLibraryURL, *cfg.FrameworkConfig.Pricing.MCPLibraryURL)
+}
+
+// TestUpdateConfig_MCPLibrarySyncInterval pins /api/config to the config.json
+// contract for mcp_library_sync_interval: 0 (sync disabled) or at least 3600
+// seconds. Anything else is refused rather than stored.
+func TestUpdateConfig_MCPLibrarySyncInterval(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	put := func(seconds int64) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"framework_config":{"mcp_library_sync_interval":%d}}`, seconds))
+		h.updateConfig(ctx)
+		return ctx
+	}
+	for _, seconds := range []int64{0, modelcatalog.MinimumPricingSyncIntervalSec, 86400} {
+		ctx := put(seconds)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
+		persisted, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, persisted.MCPLibrarySyncInterval)
+		assert.Equal(t, seconds, *persisted.MCPLibrarySyncInterval)
+	}
+	for _, seconds := range []int64{-1, 1, modelcatalog.MinimumPricingSyncIntervalSec - 1} {
+		ctx := put(seconds)
+		assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
+	}
 }
 
 // failingFrameworkConfigStore makes the framework config write fail while every
@@ -1072,6 +1544,76 @@ func TestUpdateConfig_RejectsOAuthModeWithoutIssuerURL(t *testing.T) {
 			assert.Contains(t, string(ctx.Response.Body()), "issuer_url")
 		})
 	}
+}
+
+// TestUpdateConfig_RejectsInvalidBrowserBaseURL pins that PUT /api/config refuses a
+// browser_base_url that is not an absolute http(s) base URL, or a reference that
+// resolves to nothing, as config load does.
+func TestUpdateConfig_RejectsInvalidBrowserBaseURL(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := newTestOAuth2Config(newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	for _, browser := range []string{"bifrost.corp.test", "env.BIFROST_TEST_BROWSER_URL"} {
+		t.Setenv("BIFROST_TEST_BROWSER_URL", "")
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.Contains(t, string(ctx.Response.Body()), "browser_base_url", browser)
+	}
+}
+
+// TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession pins that, with dashboard
+// auth off, browser_base_url can't be changed, since it decides where every
+// browser is sent with the consent link; resending the stored value is allowed.
+func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := newTestOAuth2Config(newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
+	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	put := func(browser string) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
+		ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(ctx)
+		return ctx
+	}
+
+	changed := put("https://attacker.example")
+	require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+	assert.Contains(t, string(changed.Response.Body()), "browser_base_url")
+	assert.Equal(t, testBrowserBase, cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL.GetValue())
+
+	same := put(testBrowserBase)
+	assert.Equal(t, fasthttp.StatusOK, same.Response.StatusCode(), string(same.Response.Body()))
+}
+
+// TestUpdateConfig_AdditionalIssuers pins the save side: a hostname clash is
+// refused with 400, and with dashboard auth off the list cannot change, since
+// every MCP client trusts each issuer on it; resending it unchanged is allowed.
+func TestUpdateConfig_AdditionalIssuers(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := withTunnelIssuer(newTestOAuth2Config(newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	put := func(issuers string, bypassed bool) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","additional_issuer_urls":` + issuers + `}}}`)
+		if bypassed {
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		}
+		h.updateConfig(ctx)
+		return ctx
+	}
+
+	clash := put(`["https://BIFROST.test/other"]`, false)
+	require.Equal(t, fasthttp.StatusBadRequest, clash.Response.StatusCode(), string(clash.Response.Body()))
+	assert.Contains(t, string(clash.Response.Body()), "repeats the hostname")
+
+	changed := put(`["https://attacker.example"]`, true)
+	require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+	assert.Contains(t, string(changed.Response.Body()), "additional_issuer_urls")
+	assert.Equal(t, testTunnelIssuer, cfg.ClientConfig.OAuth2ServerConfig.AdditionalIssuerURLs[0].GetValue())
+
+	same := put(`["`+testTunnelIssuer+`"]`, true)
+	assert.Equal(t, fasthttp.StatusOK, same.Response.StatusCode(), string(same.Response.Body()))
 }
 
 // TestUpdateConfig_RejectsFileURLsOverAPI pins the API-side rule for all three
@@ -1554,6 +2096,144 @@ func TestUpdateConfig_SkillsExternalClientURLPresence(t *testing.T) {
 	assert.Empty(t, persisted.SkillsExternalClientURL.GetValue())
 }
 
+// TestUpdateConfig_RequiredHeadersPresence checks that a save without required_headers keeps
+// the stored list, and that an explicit null or empty list clears it.
+func TestUpdateConfig_RequiredHeadersPresence(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	seed := func() {
+		cfg.ClientConfig.RequiredHeaders = []string{"x-tenant-id"}
+		require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	}
+	seed()
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	requireStored := func(t *testing.T, want []string) {
+		t.Helper()
+		assert.Equal(t, want, cfg.ClientConfig.RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Equal(t, want, persisted.RequiredHeaders)
+	}
+	requireCleared := func(t *testing.T) {
+		t.Helper()
+		assert.Empty(t, cfg.ClientConfig.RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Empty(t, persisted.RequiredHeaders)
+	}
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	requireStored(t, []string{"x-tenant-id"})
+
+	replaced := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":["x-team-id"]}}`)
+	h.updateConfig(replaced)
+	require.Equal(t, fasthttp.StatusOK, replaced.Response.StatusCode(), string(replaced.Response.Body()))
+	requireStored(t, []string{"x-team-id"})
+
+	emptied := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":[]}}`)
+	h.updateConfig(emptied)
+	require.Equal(t, fasthttp.StatusOK, emptied.Response.StatusCode(), string(emptied.Response.Body()))
+	requireCleared(t)
+
+	seed()
+	nulled := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":null}}`)
+	h.updateConfig(nulled)
+	require.Equal(t, fasthttp.StatusOK, nulled.Response.StatusCode(), string(nulled.Response.Body()))
+	requireCleared(t)
+}
+
+// TestUpdateConfig_MCPClientMetadataURL pins persistence, partial-update semantics, and validation of the
+// hosted Client ID Metadata Document URL.
+func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const hosted = "https://public.example.com/bifrost/client.json"
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	set := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,"mcp_client_metadata_url":%q}}`, hosted))
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	assert.Equal(t, hosted, cfg.GetMCPClientMetadataURL())
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.NotNil(t, persisted.MCPClientMetadataURL)
+	assert.Equal(t, hosted, persisted.MCPClientMetadataURL.GetValue())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, hosted, cfg.GetMCPClientMetadataURL(), "an omitted field keeps the stored URL")
+
+	// The accepted shapes are tabled in lib's TestMCPClientMetadataURLPolicy; here, a refusal is a 400 that
+	// names the setting, does not echo the value, and leaves the stored URL.
+	rejected := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_client_metadata_url":"https://public.example.com/client.json?v=1"}}`)
+	h.updateConfig(rejected)
+	require.Equal(t, fasthttp.StatusBadRequest, rejected.Response.StatusCode())
+	require.Contains(t, string(rejected.Response.Body()), "mcp_client_metadata_url")
+	require.NotContains(t, string(rejected.Response.Body()), "client.json?v=1")
+	assert.Equal(t, hosted, cfg.GetMCPClientMetadataURL(), "a rejected value leaves the stored URL")
+
+	// Checked before the skills URL, which the provider harness relies on to stay red without writing.
+	both := putConfigCtx(`{"client_config":{"mcp_client_metadata_url":"https://public.example.invalid/client.json?v=1","skills_external_client_url":"https://skills.example.invalid?token=refused"}}`)
+	h.updateConfig(both)
+	require.Equal(t, fasthttp.StatusBadRequest, both.Response.StatusCode())
+	require.Contains(t, string(both.Response.Body()), "mcp_client_metadata_url")
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_client_metadata_url":null}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Empty(t, cfg.GetMCPClientMetadataURL())
+}
+
+// TestUpdateConfig_MCPOAuthClientIdentity pins persistence, partial-update semantics, and validation of
+// the client_name, client_uri and logo_uri Bifrost presents to upstream MCP authorization servers.
+func TestUpdateConfig_MCPOAuthClientIdentity(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"  Acme AI Gateway ","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity())
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", persisted.MCPOAuthClientName, "surrounding whitespace is trimmed")
+	assert.Equal(t, "https://acme.example.com", persisted.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", persisted.MCPOAuthLogoURI)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "omitted fields keep the stored values")
+
+	// The accepted shapes are tabled in lib's TestMCPOAuthClientIdentityPolicy; here, a refusal is a 400
+	// that names the setting and leaves the stored values.
+	for field, value := range map[string]string{
+		"mcp_oauth_client_name": strings.Repeat("a", 256),
+		"mcp_oauth_client_uri":  "http://acme.example.com",
+		"mcp_oauth_logo_uri":    "acme.example.com/logo.png",
+	} {
+		rejected := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,%q:%q}}`, field, value))
+		h.updateConfig(rejected)
+		require.Equal(t, fasthttp.StatusBadRequest, rejected.Response.StatusCode(), field)
+		require.Contains(t, string(rejected.Response.Body()), field)
+		assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "a rejected %s leaves the stored values", field)
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"","mcp_oauth_client_uri":null,"mcp_oauth_logo_uri":""}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Equal(t, oauth2.ClientIdentity{}, cfg.GetMCPOAuthClientIdentity())
+}
+
 // TestUpdateConfigRejectsPrivateSkillsURLComponents prevents public catalogs from exposing URL credentials.
 func TestUpdateConfigRejectsPrivateSkillsURLComponents(t *testing.T) {
 	SetLogger(&mockLogger{})
@@ -1803,5 +2483,89 @@ func TestUpdateProxyConfig_ErrorsDoNotEchoURLPassword(t *testing.T) {
 			require.Equal(t, fasthttp.StatusBadRequest, put.Response.StatusCode(), string(put.Response.Body()))
 			assert.NotContains(t, string(put.Response.Body()), "s3cret", "the 400 must not quote the stored password")
 		})
+	}
+}
+
+func TestUpdateConfig_ObjectStorageTags(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	storedTags := func() configtables.ObjectStorageTags {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.ObjectStorageTags
+	}
+
+	saved := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{"logs":[{"key":"provider","field":"provider"},{"key":"team","value":"platform"}]}}}`)
+	h.updateConfig(saved)
+	require.Equal(t, fasthttp.StatusOK, saved.Response.StatusCode(), string(saved.Response.Body()))
+	require.Len(t, storedTags()["logs"], 2)
+	assert.Equal(t, "platform", storedTags()["logs"][1].Value.GetValue())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Len(t, storedTags()["logs"], 2, "an omitted field keeps the stored tags")
+
+	for _, body := range []string{
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"p","field":"nope"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"team","value":"a,b"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"env","value":"env.BIFROST_TEST_TAG_UNSET"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"traces":[]}}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.Contains(t, string(refused.Response.Body()), "object_storage_tags")
+		assert.Len(t, storedTags()["logs"], 2, "%s left the stored tags unchanged", body)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{}}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Empty(t, storedTags(), "an empty object resets every table to defaults")
+}
+
+// A save from another settings page resends the stored tags; an env var unset on this node must not block it.
+func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ClientConfig.ObjectStorageTags = configtables.ObjectStorageTags{"logs": {{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_UNSET")}}}
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	resent := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{"logs":[{"key":"env","value":{"value":"<REDACTED>","ref":"env.BIFROST_TEST_TAG_UNSET","type":"env"}}]}}}`)
+	h.updateConfig(resent)
+	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
+}
+
+func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	for _, tc := range []struct {
+		field, want string
+		status      int
+	}{
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400}, {`,"safeguards_classifier":null`, "", 200},
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.field + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, tc.status, req.Response.StatusCode(), string(req.Response.Body()))
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		_, global, _ := cfg.SafeguardModels("")
+		require.Equal(t, stored.SafeguardsClassifier, global)
+		if tc.want == "" {
+			require.Nil(t, global)
+		} else {
+			require.NotNil(t, global)
+			require.Equal(t, tc.want, global.Classifier.QualifiedName())
+			require.Equal(t, "openai/deep", global.Reviewer.QualifiedName())
+		}
 	}
 }

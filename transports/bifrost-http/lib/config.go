@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
+	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -22,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
@@ -233,6 +238,7 @@ type ConfigData struct {
 	Agents             []*AgentRegistrationFileConfig        `json:"agents,omitempty"`
 	Relays             []*schemas.RelayConfig                `json:"relays,omitempty"`
 	DatasheetOverrides []DatasheetOverrideFileConfig         `json:"datasheet_overrides,omitempty"`
+	ModelRouters       []configstore.ModelRouter             `json:"model_routers,omitempty"`
 	Governance         *configstore.GovernanceConfig         `json:"governance,omitempty"`
 	VectorStoreConfig  *vectorstore.Config                   `json:"vector_store,omitempty"`
 	ConfigStoreConfig  *configstore.Config                   `json:"config_store,omitempty"`
@@ -250,7 +256,24 @@ type ConfigData struct {
 	presentGovernanceSections map[string]bool
 	presentMCPSections        map[string]bool
 	SkillsRegistry            *SkillsRegistryConfig `json:"skills_registry,omitempty"`
-	rejectedMCPClients        map[string]bool       // file clients dropped while loading; a config.json sync keeps their stored clients
+	rejectedMCPClients        map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
+	rejectedMCPClientIDs      map[string]bool       // the same clients by their declared client_id, for a renamed entry
+	governanceInputs          *fileGovernanceInputs // what re-preparing the governance section for a retried sync reads
+}
+
+// rejectMCPClient records a file client dropped while loading, so a config.json
+// sync keeps the stored client it names, by name or by declared client_id.
+func (cd *ConfigData) rejectMCPClient(c *schemas.MCPClientConfig) {
+	if cd.rejectedMCPClients == nil {
+		cd.rejectedMCPClients = map[string]bool{}
+	}
+	cd.rejectedMCPClients[c.Name] = true
+	if c.ID != "" {
+		if cd.rejectedMCPClientIDs == nil {
+			cd.rejectedMCPClientIDs = map[string]bool{}
+		}
+		cd.rejectedMCPClientIDs[c.ID] = true
+	}
 }
 
 // SkillsRegistryConfig defines declarative skill definitions in config.json.
@@ -494,6 +517,8 @@ func (cd *ConfigData) sectionPresent(name string) bool {
 		return cd.Relays != nil
 	case "datasheet_overrides":
 		return cd.DatasheetOverrides != nil
+	case "model_routers":
+		return cd.ModelRouters != nil
 	case "governance":
 		return cd.Governance != nil
 	case "plugins":
@@ -581,6 +606,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		Agents             []*AgentRegistrationFileConfig        `json:"agents,omitempty"`
 		Relays             []*schemas.RelayConfig                `json:"relays,omitempty"`
 		DatasheetOverrides []DatasheetOverrideFileConfig         `json:"datasheet_overrides,omitempty"`
+		ModelRouters       []configstore.ModelRouter             `json:"model_routers,omitempty"`
 		Governance         *configstore.GovernanceConfig         `json:"governance,omitempty"`
 		VectorStoreConfig  json.RawMessage                       `json:"vector_store,omitempty"`
 		ConfigStoreConfig  json.RawMessage                       `json:"config_store,omitempty"`
@@ -614,6 +640,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.Agents = temp.Agents
 	cd.Relays = temp.Relays
 	cd.DatasheetOverrides = temp.DatasheetOverrides
+	cd.ModelRouters = temp.ModelRouters
 	cd.Governance = temp.Governance
 	cd.Plugins = temp.Plugins
 	cd.WebSocket = temp.WebSocket
@@ -621,6 +648,12 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.ProxyConfig = temp.ProxyConfig
 	cd.Warp = temp.Warp
 	cd.presentGovernanceSections = nil
+	cd.governanceInputs = nil
+	if temp.Governance != nil {
+		// A retried sync re-decodes these same bytes, so duplicate keys and case-insensitive matching
+		// resolve exactly as they did here.
+		cd.governanceInputs = newFileGovernanceInputs(data, temp.Version, temp.Providers, temp.MCP)
+	}
 	if rawGovernance, ok := raw["governance"]; ok && len(rawGovernance) > 0 {
 		var rawGovernanceFields map[string]json.RawMessage
 		if err := json.Unmarshal(rawGovernance, &rawGovernanceFields); err == nil {
@@ -834,6 +867,9 @@ type Config struct {
 	// the seam enterprise builds and plugins publish through. See the doc on
 	// schemas.NotificationPublisher before adding the first caller.
 	NotificationPublisher schemas.NotificationPublisher
+	// NotificationResolver marks a subject's notifications as handled. Assigned
+	// alongside NotificationPublisher.
+	NotificationResolver schemas.NotificationResolver
 
 	// EnvLabel is a short label (max 10 chars) displayed in the UI sidebar to identify the
 	// environment (e.g. "staging", "prod"). Set via config.json env_label or BIFROST_ENV_LABEL env var.
@@ -870,6 +906,7 @@ var DefaultClientConfig = configstore.ClientConfig{
 	MCPToolExecutionTimeout:         30,
 	MCPCodeModeBindingLevel:         string(schemas.CodeModeBindingLevelServer),
 	MCPEnableTempTokenAuth:          false,
+	MCPLastUserCredential:           false,
 	HideDeletedVirtualKeysInFilters: false,
 	DeleteExpiredVirtualKeys:        false,
 	EnforceVKObjectOwnership:        true,
@@ -893,6 +930,12 @@ var DefaultClientConfig = configstore.ClientConfig{
 // Note: tools_to_execute within a VK MCP config entry is NOT normalized — an empty
 // tools_to_execute already meant "skip this client" in v1.4.x, so the behavior is unchanged.
 func applyV1Compat(configData *ConfigData) {
+	applyV1CompatProviders(configData)
+	applyV1CompatGovernance(configData)
+}
+
+// applyV1CompatProviders is the provider key part of applyV1Compat.
+func applyV1CompatProviders(configData *ConfigData) {
 	// 1. Provider key models
 	for providerName, providerCfg := range configData.Providers {
 		changed := false
@@ -906,7 +949,11 @@ func applyV1Compat(configData *ConfigData) {
 			configData.Providers[providerName] = providerCfg
 		}
 	}
+}
 
+// applyV1CompatGovernance is the virtual key part of applyV1Compat. It reads only the names of the
+// file's providers and MCP clients.
+func applyV1CompatGovernance(configData *ConfigData) {
 	if configData.Governance == nil {
 		return
 	}
@@ -954,6 +1001,86 @@ func applyV1Compat(configData *ConfigData) {
 			}
 		}
 	}
+}
+
+// fileGovernanceInputs is what preparing config.json's governance section reads: the whole file as first
+// parsed, and the version and provider and MCP client names applyV1Compat consults, captured at parse time
+// because later load steps rewrite those sections.
+type fileGovernanceInputs struct {
+	config         []byte
+	version        int
+	providerNames  []string
+	mcpClientNames []string
+}
+
+func newFileGovernanceInputs(config []byte, version int, providers map[string]configstore.ProviderConfig, mcp *schemas.MCPConfig) *fileGovernanceInputs {
+	in := &fileGovernanceInputs{config: slices.Clone(config), version: version, providerNames: slices.Sorted(maps.Keys(providers))}
+	if mcp != nil {
+		for _, client := range mcp.ClientConfigs {
+			if client != nil {
+				in.mcpClientNames = append(in.mcpClientNames, client.Name)
+			}
+		}
+	}
+	return in
+}
+
+// prepareFileGovernance applies the load-time rewrites of config.json's governance section to gov, a
+// retried sync's fresh parse of it: legacy calendar flags are promoted, business_unit_id on
+// governance.budgets is dropped, and version 1 allow-lists are widened. It reads the version and names
+// captured at parse time, since loading has rewritten configData's own copies by then.
+func prepareFileGovernance(in *fileGovernanceInputs, gov *configstore.GovernanceConfig, warn func(string, ...any)) {
+	if in == nil || gov == nil {
+		return
+	}
+	scratch := &ConfigData{Version: in.version, Governance: gov, Providers: make(map[string]configstore.ProviderConfig, len(in.providerNames))}
+	for _, name := range in.providerNames {
+		scratch.Providers[name] = configstore.ProviderConfig{}
+	}
+	if in.mcpClientNames != nil {
+		scratch.MCP = &schemas.MCPConfig{}
+		for _, name := range in.mcpClientNames {
+			scratch.MCP.ClientConfigs = append(scratch.MCP.ClientConfigs, &schemas.MCPClientConfig{Name: name})
+		}
+	}
+	prepareGovernance(scratch, warn)
+}
+
+// prepareGovernance applies the load-time rewrites to cd.Governance, reading cd's version, provider names
+// and MCP client names. The first parse runs it on the decoded config itself, so it never depends on the
+// file bytes kept for retries.
+func prepareGovernance(cd *ConfigData, warn func(string, ...any)) {
+	if cd.Governance == nil {
+		return
+	}
+	// Promoted before the version 1 backfill, which copies no calendar flags.
+	promoteDeprecatedCalendarAligned(cd)
+	ignoreBudgetBusinessUnitIDs(cd, warn)
+	lockNeverBudgetOverrides(cd, warn)
+	if cd.Version == 1 {
+		applyV1CompatGovernance(cd)
+	}
+}
+
+// reparseFileGovernance parses and prepares config.json's governance section again for a retried sync.
+// authConfig is the section's auth config as loading left it: its admin password is already hashed, so it
+// is carried over rather than read back from the file.
+func reparseFileGovernance(in *fileGovernanceInputs, authConfig *configstore.AuthConfig) (*configstore.GovernanceConfig, error) {
+	// Same field type and tag as ConfigData's first decode, so the result is identical.
+	var section struct {
+		Governance *configstore.GovernanceConfig `json:"governance,omitempty"`
+	}
+	if err := json.Unmarshal(in.config, &section); err != nil {
+		return nil, fmt.Errorf("failed to parse governance config: %w", err)
+	}
+	gov := section.Governance
+	if gov == nil {
+		return nil, nil
+	}
+	// The first parse already warned.
+	prepareFileGovernance(in, gov, func(string, ...any) {})
+	gov.AuthConfig = authConfig
+	return gov, nil
 }
 
 // promoteDeprecatedCalendarAligned lifts the legacy per-budget / per-rate-limit
@@ -1048,6 +1175,53 @@ func ignoreBudgetBusinessUnitIDs(configData *ConfigData, warn func(string, ...an
 	}
 }
 
+// lockNeverBudgetOverrides makes, with a warning, every cycles override on a config.json budget
+// that never resets last until removed.
+func lockNeverBudgetOverrides(configData *ConfigData, warn func(string, ...any)) {
+	if configData == nil || configData.Governance == nil {
+		return
+	}
+	drop := func(budget *configstoreTables.TableBudget) {
+		if budget.LockNeverOverride() {
+			warn("config.json sets a cycles override on budget %q, which never resets, so the override lasts until removed instead", budget.ID)
+		}
+	}
+	dropAll := func(budgets []configstoreTables.TableBudget) {
+		for i := range budgets {
+			drop(&budgets[i])
+		}
+	}
+	governance := configData.Governance
+	dropAll(governance.Budgets)
+	for i := range governance.VirtualKeys {
+		vk := &governance.VirtualKeys[i]
+		dropAll(vk.Budgets)
+		for j := range vk.ProviderConfigs {
+			dropAll(vk.ProviderConfigs[j].Budgets)
+			for k := range vk.ProviderConfigs[j].ModelBudgets {
+				dropAll(vk.ProviderConfigs[j].ModelBudgets[k].Budgets)
+			}
+		}
+	}
+	for i := range governance.Teams {
+		dropAll(governance.Teams[i].Budgets)
+	}
+	for i := range governance.Customers {
+		dropAll(governance.Customers[i].Budgets)
+	}
+	for i := range governance.ModelConfigs {
+		dropAll(governance.ModelConfigs[i].Budgets)
+		if governance.ModelConfigs[i].Budget != nil {
+			drop(governance.ModelConfigs[i].Budget)
+		}
+	}
+	for i := range governance.Providers {
+		if governance.Providers[i].Budget != nil {
+			drop(governance.Providers[i].Budget)
+		}
+	}
+}
+
 // promoteCalendarAligned ORs each child's legacy calendar_aligned input into
 // the owner's flag and clears the child field. Treats a nil child pointer as
 // "not set" — only explicit true contributes.
@@ -1075,6 +1249,15 @@ func promoteCalendarAligned(owner *bool, budgets []configstoreTables.TableBudget
 // The UI references the same id in ui/lib/constants/featureFlags.ts.
 const FeatureFlagWarp = "warp"
 
+// FeatureFlagPhraseSuggestions gates the phrase suggestions dashboard: a
+// semantic model router's Suggestions tab, its settings sheet and the draft
+// bar. Off by default in every build, so a few deployments can try the
+// suggestion APIs before the dashboard ships. It gates only the UI: the
+// /api/routing/model-routers/{id}/suggestions routes, request capture and scheduled
+// runs keep working as a router's suggestions settings say, flag on or off.
+// The UI references the same id in ui/lib/constants/featureFlags.ts.
+const FeatureFlagPhraseSuggestions = "phrase-suggestions"
+
 // registerFeatureFlags adds Bifrost's code-declared flags to the process-wide
 // registry. LoadConfig runs more than once per process in tests, so a flag that
 // is already registered is not an error.
@@ -1086,6 +1269,12 @@ func registerFeatureFlags(_ context.Context) error {
 			Description:       "Warp, the in-dashboard agent that answers questions about this deployment's logs, spend and configuration. While off, the Warp API and UI are hidden and new logs are not indexed for Warp's semantic search.",
 			Default:           true,
 			EnterpriseDefault: new(false),
+		},
+		{
+			ID:          FeatureFlagPhraseSuggestions,
+			DisplayName: "Phrase suggestions",
+			Description: "The phrase suggestions dashboard: a semantic model router's Suggestions tab, which proposes phrases for its tiers from captured traffic. While off the dashboard hides it; the suggestion APIs and scheduled runs keep working as configured.",
+			Default:     false,
 		},
 	}
 	for _, def := range defs {
@@ -1196,16 +1385,12 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		}
 		logger.Info("loading configuration from: %s", absConfigFilePath)
 		warnMultiUnitCalendarConfig(data, logger.Warn)
-		// Promote deprecated per-budget / per-rate-limit calendar_aligned to the
-		// owning VK / Team. Independent of config version — the deprecation
-		// predates the v1/v2 allow-list split.
-		promoteDeprecatedCalendarAligned(&configData)
-		ignoreBudgetBusinessUnitIDs(&configData, logger.Warn)
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
-			applyV1Compat(&configData)
+			applyV1CompatProviders(&configData)
 		}
+		prepareGovernance(&configData, logger.Warn)
 	}
 
 	// 1. Encryption (before stores so BeforeSave hooks work correctly)
@@ -1232,6 +1417,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := loadClientConfig(ctx, config, &configData); err != nil {
 		return nil, err
 	}
+	dropDuplicateTelemetryDestinations(config.ClientConfig)
 	// Reject an out-of-range client config (e.g. auth_code_ttl above the cap)
 	// loudly at startup instead of silently correcting it, so in-memory, core,
 	// and DB state cannot diverge.
@@ -1240,6 +1426,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	}
 	if err := ApplyMCPOAuthPrivateAllowlist(config.ClientConfig.MCPOAuthPrivateAllowlist); err != nil {
 		return nil, fmt.Errorf("mcp_oauth_private_allowlist: %w", err)
+	}
+	if err := logstore.ApplyObjectStorageTags(config.ClientConfig.ObjectStorageTags, logger); err != nil {
+		return nil, fmt.Errorf("object_storage_tags: %w", err)
 	}
 	if oc := config.ClientConfig.OAuth2ServerConfig; oc != nil && slices.Contains(oc.AllowedRedirectURIs, configstoreTables.AllowAnyRedirectURI) {
 		logger.Warn(`oauth2_server_config.allowed_redirect_uris contains "*": any MCP OAuth client may register any https callback, so only the consent page stands between a user and a phishing client`)
@@ -1268,7 +1457,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	loadRelaysConfig(ctx, config, &configData)
 	// 8. Governance config
 	loadGovernanceConfig(ctx, config, &configData)
-	// 8a. Agent Gateway registrations (after governance so file-declared virtual
+	// 8a. Model routers
+	syncModelRoutersFromFile(ctx, config, &configData)
+	// 8b. Agent Gateway registrations (after governance so file-declared virtual
 	// keys exist before agent grants referencing them are written)
 	loadAgentsConfig(ctx, config, &configData)
 	// 9. Auth config
@@ -1285,6 +1476,14 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	// 11. Skills registry (after plugins, before framework)
 	loadSkillsRegistry(ctx, config, &configData)
 	// 12. Framework config and pricing manager
+	// PUT /api/config refuses an openapi_url outside the app directory; config.json
+	// gets the same rule. An env reference is checked once resolved, in
+	// ResolveFrameworkPricingConfig.
+	if fc := configData.FrameworkConfig; fc != nil && fc.Pricing != nil && fc.Pricing.OpenAPIURL != nil && !strings.HasPrefix(strings.TrimSpace(*fc.Pricing.OpenAPIURL), "env.") {
+		if err := configstore.ValidateOpenAPIURL(*fc.Pricing.OpenAPIURL); err != nil {
+			return nil, fmt.Errorf("openapi_url %w", err)
+		}
+	}
 	initFrameworkConfig(ctx, config, &configData)
 	// 13. Encryption sync
 	syncEncryption(ctx, config)
@@ -1589,6 +1788,12 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	} else if cd > configstore.MaxVKRotationCooldown {
 		return fmt.Errorf("vk_rotation_cooldown %s exceeds the maximum of %s (30 days)", cd, configstore.MaxVKRotationCooldown)
 	}
+	// Object storage tags are applied after the client config is stored, so a config the
+	// upload path would refuse is rejected here first and never reaches the store, where it
+	// would fail every later startup too. The check tolerates an env.VAR this node lacks.
+	if err := logstore.CheckObjectStorageTags(cc.ObjectStorageTags); err != nil {
+		return fmt.Errorf("object_storage_tags: %w", err)
+	}
 	// When OAuth discovery is enabled, every issuer reference (the discovery
 	// documents' issuer/token_endpoint/jwks_uri, the authorize redirect, JWT
 	// iss/aud) must come from a fixed, operator-set value rather than the
@@ -1596,6 +1801,14 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	// /.well-known/ routes. Same fail-fast-at-load philosophy as the auth_code_ttl
 	// check above: a config.json or pre-existing DB row that predates this
 	// requirement must not silently run with a Host-derived issuer.
+	// Client gateways issue the same URLs and tokens from the same issuer, so
+	// they need one pinned whatever the MCP auth mode.
+	if oc := cc.OAuth2ServerConfig; oc.AnyClientGatewayEnabled() && (!oc.IssuerURL.IsSet() || oc.IssuerURL.GetValue() == "") {
+		return fmt.Errorf("oauth2_server_config.issuer_url must be set to a non-empty value when a client gateway (oauth2_server_config.gateways) is enabled")
+	}
+	if err := cc.OAuth2ServerConfig.ValidateClientGateways(); err != nil {
+		return err
+	}
 	if cc.IsMCPOAuthDiscoveryEnabled() {
 		oc := cc.OAuth2ServerConfig
 		// A reference ("env.X") counts as set even when it resolves to nothing,
@@ -1603,6 +1816,14 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		if oc == nil || !oc.IssuerURL.IsSet() || oc.IssuerURL.GetValue() == "" {
 			return fmt.Errorf("oauth2_server_config.issuer_url must be set to a non-empty value when mcp_server_auth_mode is oauth or both")
 		}
+	}
+	// Failing rather than ignoring it: falling back to the issuer would send
+	// browsers to a hostname they may not resolve.
+	if err := configstore.ValidateOAuth2BrowserBaseURL(cc.OAuth2ServerConfig); err != nil {
+		return err
+	}
+	if err := configstore.ValidateOAuth2AdditionalIssuers(cc.OAuth2ServerConfig); err != nil {
+		return err
 	}
 	// Entries match exactly, so a partial wildcard would silently approve nothing.
 	// PUT /api/config rejects one; config.json and older DB rows reach here.
@@ -1613,6 +1834,15 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 			}
 		}
 	}
+	if err := redirectURIControlCharError(cc.OAuth2ServerConfig); err != nil {
+		return err
+	}
+	// PUT /api/config bounds the OpenAPI spec limit; config.json and older DB
+	// rows reach here, and a larger value would let one spec's parse hold
+	// several GiB.
+	if mb := cc.MCPOpenAPIMaxSpecMB; mb < 0 || mb > configstore.MaxMCPOpenAPISpecMB {
+		return fmt.Errorf("mcp_openapi_max_spec_mb %d must be between 0 (the default, 32) and %d", mb, configstore.MaxMCPOpenAPISpecMB)
+	}
 	// The allowlist relaxes an SSRF guard, so a typo must stop startup rather
 	// than leave an entry that silently matches nothing.
 	if _, err := network.ValidatePrivateTargetAllowlist(cc.MCPOAuthPrivateAllowlist); err != nil {
@@ -1621,7 +1851,112 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	if _, err := network.ValidatePrivateTargetAllowlist(cc.A2APrivateAllowlist); err != nil {
 		return fmt.Errorf("a2a_private_allowlist: %w", err)
 	}
+	if err := ValidateMCPOAuthReturnURLAllowlist(cc.MCPOAuthReturnURLAllowlist); err != nil {
+		return fmt.Errorf("mcp_oauth_return_url_allowlist: %w", err)
+	}
 	return nil
+}
+
+// maxMCPOAuthReturnURLLength bounds a return_url, which is stored on the flow and sent back in a Location header.
+const maxMCPOAuthReturnURLLength = 2048
+
+// ValidateMCPOAuthReturnURLAllowlist checks the origins an MCP OAuth callback may return the browser
+// to. Each entry is scheme://host[:port] with nothing after it, https unless the host is loopback.
+func ValidateMCPOAuthReturnURLAllowlist(entries []string) error {
+	for _, entry := range entries {
+		if _, err := mcpOAuthReturnOrigin(entry, true); err != nil {
+			return fmt.Errorf("invalid entry %q: %w", entry, err)
+		}
+	}
+	return nil
+}
+
+// mcpOAuthReturnPathPrefix is the dashboard root a root-relative return_url must sit under.
+const mcpOAuthReturnPathPrefix = "/workspace/"
+
+// ResolveMCPOAuthReturnURL checks a caller's return_url and returns the form the callback redirects
+// to, re-serialized from the parsed URL so the browser reads what was checked. An absolute URL must
+// have its origin on allowlist; a root-relative one names a dashboard page and needs no entry.
+// "" stays "": the callback then keeps its Bifrost page.
+func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, error) {
+	if returnURL == "" {
+		return "", nil
+	}
+	if len(returnURL) > maxMCPOAuthReturnURLLength {
+		return "", fmt.Errorf("return_url must be at most %d characters", maxMCPOAuthReturnURLLength)
+	}
+	if IsMCPOAuthReturnPath(returnURL) {
+		return mcpOAuthReturnPath(returnURL)
+	}
+	origin, err := mcpOAuthReturnOrigin(returnURL, false)
+	if err != nil {
+		return "", fmt.Errorf("return_url %w", err)
+	}
+	for _, entry := range allowlist {
+		if allowed, err := mcpOAuthReturnOrigin(entry, true); err == nil && allowed == origin {
+			parsed, _ := url.Parse(returnURL)
+			return parsed.String(), nil
+		}
+	}
+	return "", fmt.Errorf("return_url origin %s is not in mcp_oauth_return_url_allowlist", origin)
+}
+
+// IsMCPOAuthReturnPath reports whether a return_url is the root-relative form, a page on Bifrost itself.
+func IsMCPOAuthReturnPath(returnURL string) bool {
+	return strings.HasPrefix(returnURL, "/")
+}
+
+// mcpOAuthReturnPath checks a root-relative return_url: a dashboard path, written without
+// server.base_path, that a browser cannot read as another host or walk out of the dashboard with.
+func mcpOAuthReturnPath(value string) (string, error) {
+	refused := fmt.Errorf("return_url must be an absolute http(s) URL or a path under %s", mcpOAuthReturnPathPrefix)
+	if strings.ContainsFunc(value, func(r rune) bool { return r == '\\' || r == '#' || r < 0x20 || r == 0x7f }) {
+		return "", refused
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil || parsed.Opaque != "" {
+		return "", refused
+	}
+	// parsed.Path is decoded, so an encoded dot segment or backslash is caught here too.
+	if !strings.HasPrefix(parsed.Path, mcpOAuthReturnPathPrefix) || strings.Contains(parsed.Path, "\\") || path.Clean(parsed.Path) != strings.TrimSuffix(parsed.Path, "/") {
+		return "", refused
+	}
+	return parsed.String(), nil
+}
+
+// mcpOAuthReturnOrigin parses value as an absolute http(s) URL without userinfo or fragment and
+// returns its origin, lowercased and without a default port. originOnly also refuses a path or query.
+func mcpOAuthReturnOrigin(value string, originOnly bool) (string, error) {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	scheme, host := strings.ToLower(parsed.Scheme), strings.ToLower(parsed.Hostname())
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	if host == "" || strings.ContainsAny(host, "*\\") {
+		return "", fmt.Errorf("must name one host, without wildcards")
+	}
+	if scheme == "http" && !network.IsLocalhost(host) {
+		return "", fmt.Errorf("must use https unless the host is localhost")
+	}
+	if parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return "", fmt.Errorf("must not carry userinfo or a fragment")
+	}
+	if originOnly && ((parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || strings.Contains(value, "?")) {
+		return "", fmt.Errorf("must be an origin (scheme://host[:port]) without a path or query")
+	}
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, nil
 }
 
 // ApplyMCPOAuthPrivateAllowlist publishes entries as the private-target
@@ -1657,6 +1992,22 @@ func sanitizeMCPExternalOAuthURLs(client *configstore.ClientConfig) {
 		logger.Warn("mcp_external_client_url %v; override will be ignored and OAuth URLs will fall back to the request Host header", err)
 		client.MCPExternalClientURL = nil
 	}
+	if err := ValidateClientMetadataURL(client.MCPClientMetadataURL.GetValue()); err != nil {
+		logger.Warn("mcp_client_metadata_url %v; Bifrost's Client ID Metadata Document will be served under mcp_external_client_url", err)
+		client.MCPClientMetadataURL = nil
+	}
+	if err := ValidateMCPOAuthClientName(client.MCPOAuthClientName); err != nil {
+		logger.Warn("mcp_oauth_client_name %v; the default client name will be used", err)
+		client.MCPOAuthClientName = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthClientURI); err != nil {
+		logger.Warn("mcp_oauth_client_uri %v; the MCP external client URL will be used", err)
+		client.MCPOAuthClientURI = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthLogoURI); err != nil {
+		logger.Warn("mcp_oauth_logo_uri %v; no logo will be presented", err)
+		client.MCPOAuthLogoURI = ""
+	}
 	if err := configstore.ValidatePublicBaseURL(client.SkillsExternalClientURL.GetValue()); err != nil {
 		logger.Warn("skills_external_client_url %v; marketplace serving will be disabled", err)
 		client.SkillsExternalClientURL = nil
@@ -1664,6 +2015,10 @@ func sanitizeMCPExternalOAuthURLs(client *configstore.ClientConfig) {
 	if err := configstore.ValidatePublicBaseURL(client.A2AExternalClientURL.GetValue()); err != nil {
 		logger.Warn("a2a_external_client_url %v; Agent Gateway protocol endpoints will be disabled", err)
 		client.A2AExternalClientURL = nil
+	}
+	if err := configstore.ValidatePublicBaseURL(client.BifrostURL.GetValue()); err != nil {
+		logger.Warn("bifrost_url %v; it will be ignored and self URLs will follow the request", err)
+		client.BifrostURL = nil
 	}
 }
 
@@ -1707,7 +2062,7 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		}
 		// Check hashability before saving client settings. loadAuthConfig accepts
 		// this prepared hash, so initial setup does not hash the password twice.
-		if firstAdmin && !isBcryptHash(fileAuth.AdminPassword.GetValue()) {
+		if firstAdmin && !isPasswordHash(fileAuth.AdminPassword.GetValue()) {
 			hashed, hashErr := encrypt.Hash(fileAuth.AdminPassword.GetValue())
 			if hashErr != nil {
 				return fmt.Errorf("invalid initial admin password: %w", hashErr)
@@ -1730,6 +2085,11 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 	// even though both decode to the same boolean. Preserve legacy hashes on upgrade.
 	var fileHash, baseHash string
 	if configData.Client != nil {
+		// Checked before hashing: a file URI imitating the gateway block's NUL framing must
+		// fail here, not match a stored row's hash and be silently ignored.
+		if err := redirectURIControlCharError(configData.Client.OAuth2ServerConfig); err != nil {
+			return err
+		}
 		fileHash, err = configData.Client.GenerateClientConfigHashWithToolManager(toolManagerFromFile)
 		if err != nil {
 			return fmt.Errorf("failed to hash client config: %w", err)
@@ -1843,6 +2203,9 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if config.ClientConfig.MCPMaxProtocolVersion == "" {
 			config.ClientConfig.MCPMaxProtocolVersion = clientConfig.MCPMaxProtocolVersion
 		}
+		if config.ClientConfig.MCPServerMaxProtocolVersion == "" {
+			config.ClientConfig.MCPServerMaxProtocolVersion = clientConfig.MCPServerMaxProtocolVersion
+		}
 		applyClientConfigDefaults(config.ClientConfig)
 		applyToolManagerToClientConfig(config.ClientConfig, toolManagerFromFile)
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
@@ -1852,11 +2215,47 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 	return nil
 }
 
+// redirectURIControlCharError refuses a redirect URI holding a control character, as the
+// config API does. No working callback has one, and the config hash relies on it: the client
+// gateway block is framed by a NUL no redirect URI may reach.
+func redirectURIControlCharError(oc *configstoreTables.OAuth2ServerConfig) error {
+	if oc == nil {
+		return nil
+	}
+	for _, uri := range oc.AllowedRedirectURIs {
+		if strings.ContainsFunc(uri, unicode.IsControl) {
+			return fmt.Errorf("oauth2_server_config.allowed_redirect_uris entry %q contains a control character", uri)
+		}
+	}
+	return nil
+}
+
+// dropDuplicateTelemetryDestinations skips every Claude Code telemetry collector listed more than
+// once, with a warning, so startup neither fails nor persists them; forwarding is paused when no
+// collector is left. PUT /api/config still refuses them.
+func dropDuplicateTelemetryDestinations(cc *configstore.ClientConfig) {
+	if cc == nil {
+		return
+	}
+	gw := cc.OAuth2ServerConfig.ClaudeCodeGateway()
+	if gw == nil || gw.Telemetry == nil {
+		return
+	}
+	for _, i := range gw.Telemetry.DropDuplicateDestinations() {
+		logger.Warn("skipping oauth2_server_config.gateways.claude_code.telemetry.destinations[%d]: its endpoint is listed more than once, so every entry for it is skipped; list each collector once", i)
+	}
+	if gw.Telemetry.Enabled && len(gw.Telemetry.Destinations) == 0 {
+		gw.Telemetry.Enabled = false
+		logger.Warn("pausing oauth2_server_config.gateways.claude_code.telemetry: no collector is left after skipping repeated ones")
+	}
+}
+
 // persistReconciledClientConfig validates the client config loadClientConfig
 // settled on, then writes it to the store. LoadConfig validates it again once
 // loading finishes; checking first as well keeps a value startup would reject
 // out of the store, so correcting config.json is enough to recover.
 func persistReconciledClientConfig(ctx context.Context, config *Config) error {
+	dropDuplicateTelemetryDestinations(config.ClientConfig)
 	if err := validateClientConfig(config.ClientConfig); err != nil {
 		return err
 	}
@@ -2020,6 +2419,12 @@ func processProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		return fmt.Errorf("invalid on_client_disconnect for provider %s: %w", provider, err)
+	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
+	}
 
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2033,6 +2438,9 @@ func processProvider(
 		}
 		if err := providerKeyInFile.Aliases.Validate(baseProvider); err != nil {
 			return fmt.Errorf("invalid aliases for key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
+		}
+		if err := schemas.ValidateKeyServiceTier(baseProvider, providerKeyInFile.ServiceTier); err != nil {
+			return fmt.Errorf("invalid key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
 		}
 	}
 	// Generate hash from config.json provider config
@@ -2061,6 +2469,12 @@ func processAuthoritativeProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		logger.Warn("invalid passthrough for provider %s (writing through): %v", provider, err)
 	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		logger.Warn("invalid on_client_disconnect for provider %s (writing through): %v", provider, err)
+	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
+	}
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
 		baseProvider = providerCfgInFile.CustomProviderConfig.BaseProviderType
@@ -2071,6 +2485,9 @@ func processAuthoritativeProvider(
 		}
 		if err := providerKeyInFile.Aliases.Validate(baseProvider); err != nil {
 			logger.Warn("invalid aliases for key %q in provider %s (writing through): %v", providerKeyInFile.Name, provider, err)
+		}
+		if err := schemas.ValidateKeyServiceTier(baseProvider, providerKeyInFile.ServiceTier); err != nil {
+			logger.Warn("invalid key %q in provider %s (writing through): %v", providerKeyInFile.Name, provider, err)
 		}
 	}
 	fileProviderConfigHash, err := providerCfgInFile.GenerateConfigHash(string(provider))
@@ -2192,6 +2609,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					Enabled:                dbKey.Enabled,
 					UseForBatchAPI:         dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
+					ServiceTier:            dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v, falling back to name comparison", dbKey.Name, provider, err)
@@ -2286,6 +2704,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					Enabled:                dbKey.Enabled,
 					UseForBatchAPI:         dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
+					ServiceTier:            dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v", dbKey.Name, provider, err)
@@ -2334,18 +2753,18 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 // row carries the document and never depends on the file staying in place, and
 // the server-computed metadata is filled from a parse so the stored row matches
 // an API-created one. A spec_url is left to be fetched at connect time.
-func prepareOpenAPIClientFromFile(c *schemas.MCPClientConfig, configDir string) error {
+func prepareOpenAPIClientFromFile(c *schemas.MCPClientConfig, configDir string, maxSpecBytes int) error {
 	if c.OpenAPIConfig == nil {
 		return fmt.Errorf("connection_type 'openapi' requires openapi_config")
 	}
 	switch c.AuthType {
-	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders:
+	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeAWSSigV4:
 	default:
-		return fmt.Errorf("auth_type %q is not supported for connection_type 'openapi' (use none, headers or per_user_headers)", c.AuthType)
+		return fmt.Errorf("auth_type %q is not supported for connection_type 'openapi' (use none, headers, per_user_headers or aws_sigv4)", c.AuthType)
 	}
 	oc := c.OpenAPIConfig
 	if strings.TrimSpace(oc.Spec) == "" && oc.SpecFile != nil && strings.TrimSpace(*oc.SpecFile) != "" {
-		data, err := openapimcp.LoadFile(*oc.SpecFile, configDir)
+		data, err := openapimcp.LoadFile(*oc.SpecFile, configDir, maxSpecBytes)
 		if err != nil {
 			return fmt.Errorf("openapi_config.spec_file: %w", err)
 		}
@@ -2356,7 +2775,7 @@ func prepareOpenAPIClientFromFile(c *schemas.MCPClientConfig, configDir string) 
 		if oc.SpecURL != nil {
 			specURL = *oc.SpecURL
 		}
-		_, syn, err := openapimcp.Preview([]byte(oc.Spec), openapimcp.ParseOptions{SpecURL: specURL}, openapimcp.SynthesizeOptions{ClientName: c.Name, IncludeDeprecated: oc.IncludeDeprecated}, oc.BaseURL)
+		_, syn, err := openapimcp.Preview([]byte(oc.Spec), openapimcp.ParseOptions{SpecURL: specURL, MaxBytes: maxSpecBytes}, openapimcp.SynthesizeOptions{ClientName: c.Name, IncludeDeprecated: oc.IncludeDeprecated}, oc.BaseURL)
 		if err != nil {
 			return fmt.Errorf("openapi_config.spec: %w", err)
 		}
@@ -2379,15 +2798,50 @@ func ResolveMCPClientAuthType(authType schemas.MCPAuthType, connectionType schem
 		return schemas.MCPAuthTypeHeaders, nil
 	case schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeOauth:
 		return authType, nil
+	case schemas.MCPAuthTypeClientCredentials:
+		// The bearer token goes on an HTTP request, which a STDIO subprocess never receives.
+		if connectionType == schemas.MCPConnectionTypeSTDIO {
+			return "", fmt.Errorf("auth_type %q is not supported for connection_type '%s' (use connection_type 'http' or 'sse')", authType, connectionType)
+		}
+		return authType, nil
+	case schemas.MCPAuthTypeAWSSigV4:
+		// The signature goes on an HTTP request: the MCP server's, or an openapi upstream's.
+		if connectionType == schemas.MCPConnectionTypeSTDIO {
+			return "", fmt.Errorf("auth_type %q is not supported for connection_type '%s' (use connection_type 'http', 'sse' or 'openapi')", authType, connectionType)
+		}
+		return authType, nil
 	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeTokenExchange:
 		if connectionType == schemas.MCPConnectionTypeSSE || connectionType == schemas.MCPConnectionTypeSTDIO {
 			return "", fmt.Errorf("auth_type %q is not supported for connection_type '%s' (use connection_type 'http')", authType, connectionType)
 		}
 		return authType, nil
 	default:
-		return "", fmt.Errorf("Invalid auth_type %q: must be one of none, headers, oauth, per_user_oauth, per_user_headers, token_exchange", authType)
+		return "", fmt.Errorf("Invalid auth_type %q: must be one of none, headers, oauth, per_user_oauth, per_user_headers, token_exchange, client_credentials, aws_sigv4", authType)
 	}
 }
+
+// NormalizeMCPClientDescription returns an MCP client description trimmed of surrounding
+// whitespace, or why it cannot be stored. Models read the description in the code mode
+// catalogue, so it must stay one short line: at most schemas.MaxMCPClientDescriptionLength
+// characters (the unit config.schema.json's maxLength counts) and no control or line-separator characters (newline, carriage return and tab
+// included). The API create and update and the config.json load all apply it.
+func NormalizeMCPClientDescription(description string) (string, error) {
+	description = strings.TrimSpace(description)
+	if length := utf8.RuneCountInString(description); length > schemas.MaxMCPClientDescriptionLength {
+		return "", fmt.Errorf("description must be at most %d characters, got %d", schemas.MaxMCPClientDescriptionLength, length)
+	}
+	if strings.ContainsFunc(description, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}) {
+		return "", fmt.Errorf("description must be a single line without control characters")
+	}
+	return description, nil
+}
+
+// mcpClientCredentialsLoadTimeout bounds discovering a client_credentials token
+// endpoint while loading config.json, so an unreachable upstream delays startup
+// by at most this long.
+const mcpClientCredentialsLoadTimeout = 15 * time.Second
 
 // loadMCPConfig loads the MCP client configs from the store and config.json and
 // reconciles the two. A config.json client that cannot be created is skipped, and a
@@ -2399,8 +2853,28 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 		}
 		return
 	}
+	logger.Debug("getting MCP config from store")
+	tableMCPConfig, storeErr := config.ConfigStore.GetMCPConfig(ctx)
+	if storeErr != nil {
+		logger.Warn("failed to get MCP config from store: %v", storeErr)
+	}
 	// Validate MCP client names from config file before processing
 	if configData.MCP != nil && len(configData.MCP.ClientConfigs) > 0 {
+		// Matched the way the sync will match: by name, then, where config.json is
+		// the source of truth, by declared client_id (syncMCPConfigFromFile).
+		storedByName := map[string]*schemas.MCPClientConfig{}
+		storedByID := map[string]*schemas.MCPClientConfig{}
+		if tableMCPConfig != nil {
+			for _, stored := range tableMCPConfig.ClientConfigs {
+				if stored != nil {
+					storedByName[stored.Name] = stored
+					if stored.ID != "" {
+						storedByID[stored.ID] = stored
+					}
+				}
+			}
+		}
+		matchByID := configData.isConfigJSONSourceOfTruth() && configData.sectionPresent("mcp")
 		valid := make([]*schemas.MCPClientConfig, 0, len(configData.MCP.ClientConfigs))
 		for _, c := range configData.MCP.ClientConfigs {
 			if c == nil {
@@ -2413,13 +2887,53 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			authType, err := ResolveMCPClientAuthType(c.AuthType, c.ConnectionType)
 			if err != nil {
 				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
-				if configData.rejectedMCPClients == nil {
-					configData.rejectedMCPClients = map[string]bool{}
-				}
-				configData.rejectedMCPClients[c.Name] = true
+				configData.rejectMCPClient(c)
 				continue
 			}
 			c.AuthType = authType
+			description, err := NormalizeMCPClientDescription(c.Description)
+			if err != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+				configData.rejectMCPClient(c)
+				continue
+			}
+			c.Description = description
+			// Lowercased here so the runtime and the store hold the keys the API would save.
+			c.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(c.PerUserHeaderKeys)
+			// The token endpoint is discovered and stored the same way the API does
+			// on save; a client whose endpoint cannot be resolved is skipped. A stored
+			// client keeps its auth type, connection string, public-only rule, and its
+			// block when the entry omits one (pinMCPClientImmutableFields), so
+			// preparation uses what will run.
+			stored := storedByName[c.Name]
+			if stored == nil && matchByID && c.ID != "" {
+				stored = storedByID[c.ID]
+			}
+			effectiveAuth, serverURL, requirePublic := c.AuthType, c.ConnectionString, c.RequirePublicTarget
+			if stored != nil {
+				effectiveAuth = cmp.Or(stored.AuthType, schemas.MCPAuthTypeHeaders)
+				serverURL = stored.ConnectionString
+				requirePublic = requirePublic || stored.RequirePublicTarget
+			}
+			keepsStoredBlock := c.ClientCredentials == nil && stored != nil && stored.ClientCredentials != nil
+			// A declared credential whose reference resolves to nothing would replace a
+			// working block (or create a client) that cannot get a token.
+			if field := unresolvedClientCredential(c.ClientCredentials); effectiveAuth == schemas.MCPAuthTypeClientCredentials && field != "" {
+				logger.Error("skipping MCP client config %q from config file: client_credentials.%s resolves to an empty value; an existing client keeps its stored configuration", c.Name, field)
+				configData.rejectMCPClient(c)
+				continue
+			}
+			if effectiveAuth == schemas.MCPAuthTypeClientCredentials && !keepsStoredBlock {
+				resolveCtx, cancel := context.WithTimeout(ctx, mcpClientCredentialsLoadTimeout)
+				resolved, err := oauth2.PrepareClientCredentials(resolveCtx, strings.TrimSpace(serverURL.GetValue()), requirePublic, c.ClientCredentials)
+				cancel()
+				if err != nil {
+					logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+					configData.rejectMCPClient(c)
+					continue
+				}
+				c.ClientCredentials = resolved
+			}
 			if c.AuthType == schemas.MCPAuthTypeTokenExchange {
 				if isEnterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool); !isEnterprise {
 					logger.Error("skipping MCP client config %q from config file: auth_type 'token_exchange' is not supported", c.Name)
@@ -2428,12 +2942,19 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			}
 			// Refused before anything is written: storing the flag on a client it
 			// cannot apply to would also apply what turning it on deletes.
-			if err := mcp.ValidatePerUserDiscovery(c); err != nil {
-				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
-				if configData.rejectedMCPClients == nil {
-					configData.rejectedMCPClients = map[string]bool{}
-				}
-				configData.rejectedMCPClients[c.Name] = true
+			flagErr := c.ServerTypeOnSlug.Validate()
+			if flagErr == nil {
+				flagErr = c.LastUserCredential.Validate()
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidatePerUserDiscovery(c)
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidateLastUserCredential(c)
+			}
+			if flagErr != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, flagErr)
+				configData.rejectMCPClient(c)
 				continue
 			}
 			// oauth_config_id is server-managed state — a credentials-row
@@ -2465,12 +2986,9 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			// keeps its own record instead (see pinMCPClientImmutableFields).
 			c.PendingVerification = mcpClientStartsPendingVerification(c)
 			if c.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
-				if err := prepareOpenAPIClientFromFile(c, config.ConfigDir()); err != nil {
+				if err := prepareOpenAPIClientFromFile(c, config.ConfigDir(), mcpOpenAPIMaxSpecBytes(config.ClientConfig)); err != nil {
 					logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
-					if configData.rejectedMCPClients == nil {
-						configData.rejectedMCPClients = map[string]bool{}
-					}
-					configData.rejectedMCPClients[c.Name] = true
+					configData.rejectMCPClient(c)
 					continue
 				}
 			}
@@ -2479,14 +2997,8 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 		configData.MCP.ClientConfigs = valid
 	}
 
-	if config.ConfigStore != nil {
-		logger.Debug("getting MCP config from store")
-		tableMCPConfig, err := config.ConfigStore.GetMCPConfig(ctx)
-		if err != nil {
-			logger.Warn("failed to get MCP config from store: %v", err)
-		} else if tableMCPConfig != nil {
-			config.MCPConfig = tableMCPConfig
-		}
+	if storeErr == nil && tableMCPConfig != nil {
+		config.MCPConfig = tableMCPConfig
 	}
 
 	if config.MCPConfig != nil {
@@ -2532,6 +3044,24 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 	}
 }
 
+// unresolvedClientCredential names the first credential in cc that is declared
+// but resolves to an empty value (an env. or vault. reference with nothing behind
+// it), or returns "".
+func unresolvedClientCredential(cc *schemas.MCPClientCredentialsConfig) string {
+	if cc == nil {
+		return ""
+	}
+	for _, field := range []struct {
+		name  string
+		value *schemas.SecretVar
+	}{{"client_id", cc.ClientID}, {"client_secret", cc.ClientSecret}, {"private_key", cc.PrivateKey}} {
+		if field.value.IsSet() && field.value.GetValue() == "" {
+			return field.name
+		}
+	}
+	return ""
+}
+
 // pinnedPerUserDiscoveryError checks fileClient's per_user_discovery against the
 // auth and connection types its existing client keeps, which
 // pinMCPClientImmutableFields will pin it to. Loading checked it against the
@@ -2539,12 +3069,17 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 // the flag on a client it cannot apply to, which then fails to load at every
 // boot. An unset flag stays valid: it keeps or clears the stored value.
 func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) error {
-	return mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{
-		Name:             fileClient.Name,
-		AuthType:         existing.AuthType,
-		ConnectionType:   existing.ConnectionType,
-		PerUserDiscovery: fileClient.PerUserDiscovery,
-	})
+	pinned := &schemas.MCPClientConfig{
+		Name:               fileClient.Name,
+		AuthType:           existing.AuthType,
+		ConnectionType:     existing.ConnectionType,
+		PerUserDiscovery:   fileClient.PerUserDiscovery,
+		LastUserCredential: fileClient.LastUserCredential,
+	}
+	if err := mcp.ValidatePerUserDiscovery(pinned); err != nil {
+		return err
+	}
+	return mcp.ValidateLastUserCredential(pinned)
 }
 
 // pinMCPClientImmutableFields rewrites a file-declared client so that fields
@@ -2631,6 +3166,14 @@ func pinMCPClientImmutableFields(fileClient, existing *schemas.MCPClientConfig) 
 		existing.TokenExchange != nil {
 		logger.Warn("token_exchange cannot be emptied for MCP client %q (auth_type 'token_exchange'); keeping the stored block", existing.Name)
 		fileClient.TokenExchange = existing.TokenExchange
+	}
+	if fileClient.AuthType == schemas.MCPAuthTypeClientCredentials && fileClient.ClientCredentials == nil && existing.ClientCredentials != nil {
+		logger.Warn("client_credentials cannot be emptied for MCP client %q (auth_type 'client_credentials'); keeping the stored block", existing.Name)
+		fileClient.ClientCredentials = existing.ClientCredentials
+	}
+	if fileClient.AuthType == schemas.MCPAuthTypeAWSSigV4 && fileClient.AWSSigV4 == nil && existing.AWSSigV4 != nil {
+		logger.Warn("aws_sigv4 cannot be emptied for MCP client %q (auth_type 'aws_sigv4'); keeping the stored block", existing.Name)
+		fileClient.AWSSigV4 = existing.AWSSigV4
 	}
 
 	fileClient.OauthConfigID = existing.OauthConfigID
@@ -2926,6 +3469,8 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.EndpointSlug = clientConfig.EndpointSlug
 	row.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys)
 	row.TokenExchange = clientConfig.TokenExchange
+	row.ClientCredentials = clientConfig.ClientCredentials
+	row.AWSSigV4 = clientConfig.AWSSigV4
 	row.OauthConfigID = clientConfig.OauthConfigID
 	row.DiscoveredTools = clientConfig.DiscoveredTools
 	row.DiscoveredInstructions = clientConfig.DiscoveredInstructions
@@ -2939,6 +3484,7 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.PromptsToExpose = clientConfig.PromptsToExpose
 	row.ResourcesToExpose = clientConfig.ResourcesToExpose
 	row.PerUserDiscovery = clientConfig.PerUserDiscovery
+	row.LastUserCredential = clientConfig.LastUserCredential
 }
 
 // mcpClientPerUserDiscoveryOn reports whether c has per_user_discovery on.
@@ -2986,6 +3532,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 	clientConfigsToAdd := make([]*schemas.MCPClientConfig, 0)
 	clientConfigsToUpdate := make([]configstoreTables.TableMCPClient, 0)
 	perUserDiscoveryChanged := make(map[string]*schemas.MCPClientConfig)
+	clientHashUpgrades := make(map[string][2]string) // client ID -> stored pre-code-mode hash and its current form
 	for _, newClientConfig := range tempMCPConfig.ClientConfigs {
 		if newClientConfig == nil {
 			continue
@@ -3014,6 +3561,14 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			if newClientConfig.Name != "" && existingClientConfig.Name == newClientConfig.Name {
 				found = true
 				if existingClientConfig.ConfigHash != fileHash {
+					if legacy, err := configstore.MCPClientHashMatchesLegacyCodeMode(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
+						// Same file client, hashed before is_code_mode_client was: keep the stored edits and move the
+						// stored hash to the current form so this runs once.
+						logger.Debug("MCP client %q carries a pre-code-mode hash, keeping DB config", newClientConfig.Name)
+						clientHashUpgrades[existingClientConfig.ID] = [2]string{existingClientConfig.ConfigHash, fileHash}
+						existingClientConfig.ConfigHash = fileHash
+						break
+					}
 					if err := pinnedPerUserDiscoveryError(newClientConfig, existingClientConfig); err != nil {
 						logger.Error("skipping MCP client config %q from config file: %v; keeping the stored configuration", newClientConfig.Name, err)
 						break
@@ -3063,6 +3618,9 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 	}
 	// Add new client configs to existing ones.
 	config.MCPConfig.ClientConfigs = append(mcpConfig.ClientConfigs, clientConfigsToAdd...)
+	if config.ConfigStore != nil {
+		upgradeMCPClientConfigHashes(ctx, config.ConfigStore, clientHashUpgrades)
+	}
 	// Persist additions and config-driven updates.
 	if config.ConfigStore != nil && (len(clientConfigsToAdd) > 0 || len(clientConfigsToUpdate) > 0) {
 		logger.Debug("updating MCP config in store with %d new clients and %d updated clients", len(clientConfigsToAdd), len(clientConfigsToUpdate))
@@ -3078,6 +3636,16 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			} else if client := perUserDiscoveryChanged[update.ClientID]; client != nil {
 				readBackPerUserDiscoveryChange(ctx, config.ConfigStore, client)
 			}
+		}
+	}
+}
+
+// upgradeMCPClientConfigHashes moves each stored client's config_hash from its old form to the current one,
+// writing nothing else. A hash another node has already moved is left alone.
+func upgradeMCPClientConfigHashes(ctx context.Context, store configstore.ConfigStore, hashes map[string][2]string) {
+	for id, hash := range hashes {
+		if _, err := store.UpdateMCPClientConfigHash(ctx, id, hash[0], hash[1]); err != nil {
+			logger.Warn("failed to upgrade config hash of MCP client %s: %v", id, err)
 		}
 	}
 }
@@ -3198,22 +3766,33 @@ func applyMCPGlobalSettingsToClientConfig(ctx context.Context, config *Config, m
 	}
 }
 
-// applyMCPMaxProtocolVersion reconciles mcp.max_protocol_version into the stored client config and
-// hands the result to core. An absent value keeps the stored one even when the file is the source
-// of truth, so an upgrade never lifts the cap the migration set. Reports whether the stored value
-// changed.
+// applyMCPMaxProtocolVersion reconciles mcp.max_protocol_version and mcp.server_max_protocol_version
+// into the stored client config and hands the result on. An absent value keeps the stored one even
+// when the file is the source of truth, so an upgrade never lifts the cap the migration set. Reports
+// whether a stored value changed.
 func applyMCPMaxProtocolVersion(cc *configstore.ClientConfig, mcpCfg *schemas.MCPConfig) bool {
-	changed := false
-	if v := mcpCfg.MaxProtocolVersion; v != "" {
-		if err := schemas.ValidateMCPMaxProtocolVersion("mcp.max_protocol_version", v); err != nil {
-			logger.Warn("ignoring %v", err)
-		} else if v != cc.MCPMaxProtocolVersion {
-			cc.MCPMaxProtocolVersion = v
-			changed = true
-		}
-	}
+	upstream := reconcileMCPProtocolCap("mcp.max_protocol_version", mcpCfg.MaxProtocolVersion, &cc.MCPMaxProtocolVersion)
+	gateway := reconcileMCPProtocolCap("mcp.server_max_protocol_version", mcpCfg.ServerMaxProtocolVersion, &cc.MCPServerMaxProtocolVersion)
 	mcpCfg.MaxProtocolVersion = cc.MCPMaxProtocolVersion
-	return changed
+	mcpCfg.ServerMaxProtocolVersion = cc.MCPServerMaxProtocolVersion
+	return upstream || gateway
+}
+
+// reconcileMCPProtocolCap stores a declared cap in stored and reports whether it changed. An absent
+// or invalid declaration keeps the stored value.
+func reconcileMCPProtocolCap(field, declared string, stored *string) bool {
+	if declared == "" {
+		return false
+	}
+	if err := schemas.ValidateMCPMaxProtocolVersion(field, declared); err != nil {
+		logger.Warn("ignoring %v", err)
+		return false
+	}
+	if declared == *stored {
+		return false
+	}
+	*stored = declared
+	return true
 }
 
 func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreTables.TableMCPClient, error) {
@@ -3254,8 +3833,11 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 	return configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		EndpointSlug:           clientConfig.EndpointSlug,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
+		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -3282,6 +3864,8 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 		PerUserHeaderKeys:      mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys),
 		TokenExchange:          clientConfig.TokenExchange,
+		ClientCredentials:      clientConfig.ClientCredentials,
+		AWSSigV4:               clientConfig.AWSSigV4,
 		PendingOAuthConfig:     clientConfig.PendingOAuthConfig,
 		OpenAPIConfig:          clientConfig.OpenAPIConfig,
 		ConfigHash:             clientConfig.ConfigHash,
@@ -3331,6 +3915,12 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 	for name := range configData.rejectedMCPClients {
 		if existing := existingByName[name]; existing != nil && existing.ID != "" && !keepIDs[existing.ID] {
 			keepIDs[existing.ID] = true
+			runtimeClients = append(runtimeClients, existing)
+		}
+	}
+	for id := range configData.rejectedMCPClientIDs {
+		if existing := existingByID[id]; existing != nil && !keepIDs[id] {
+			keepIDs[id] = true
 			runtimeClients = append(runtimeClients, existing)
 		}
 	}
@@ -3767,14 +4357,110 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 	}
 }
 
-// loadGovernanceConfig loads and merges governance config from file
+// loadGovernanceConfig loads and merges governance config from file. The sync is retried from a fresh
+// parse of the file's governance section and a fresh store read when Postgres aborts it as a deadlock or
+// serialization failure, which a usage dump on another node can cause; the last failure is fatal.
 func loadGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData) {
-	if configData.Governance != nil {
-		if err := resolveGovernanceKeyReferences(ctx, config, configData.Governance); err != nil {
-			logger.Fatal("failed to resolve governance key references: %v", err)
+	for attempt := 1; ; attempt++ {
+		if attempt > 1 {
+			// The failed attempt edited the file's entries in place, so this one starts from a fresh parse.
+			var authConfig *configstore.AuthConfig
+			if configData.Governance != nil {
+				authConfig = configData.Governance.AuthConfig
+			}
+			governance, err := reparseFileGovernance(configData.governanceInputs, authConfig)
+			if err != nil {
+				logger.Fatal("failed to sync governance config: %v", err)
+				return
+			}
+			configData.Governance = governance
+		}
+		var err error
+		if configData.Governance != nil {
+			// The key lookup reads the store too, so a conflict there is retried like one in the merge.
+			if err = resolveGovernanceKeyReferences(ctx, config, configData.Governance); err != nil && !configstore.IsRetryableTransactionError(err) {
+				logger.Fatal("failed to resolve governance key references: %v", err)
+				return
+			}
+		}
+		if err == nil {
+			err = loadGovernanceConfigOnce(ctx, config, configData)
+		}
+		if err == nil {
+			return
+		}
+		// Without the file's bytes (a config built in code) there is nothing to restart from, and a
+		// failure after the commit is not fixed by running the sync again.
+		var committed *governanceSyncCommittedError
+		if attempt >= governanceSyncAttempts || configData.governanceInputs == nil || errors.As(err, &committed) || !isRetryableGovernanceSyncError(err) {
+			logger.Fatal("failed to sync governance config: %v", err)
+			return
+		}
+		delay := governanceSyncRetryDelay(attempt)
+		logger.Warn("governance config sync conflicted with another transaction (attempt %d of %d), retrying in %s: %v", attempt, governanceSyncAttempts, delay, err)
+		select {
+		case <-ctx.Done():
+			logger.Fatal("failed to sync governance config: %v", ctx.Err())
+			return
+		case <-time.After(delay):
 		}
 	}
+}
 
+// errGovernanceStoreChanged marks an attempt that found a row gone that its store read had, such as a
+// virtual key another replica deleted first. A fresh attempt reads the store again.
+var errGovernanceStoreChanged = errors.New("governance store changed during the sync")
+
+// isRetryableGovernanceSyncError reports whether a fresh sync attempt may succeed where this one failed.
+func isRetryableGovernanceSyncError(err error) bool {
+	return configstore.IsRetryableTransactionError(err) || errors.Is(err, errGovernanceStoreChanged)
+}
+
+// governanceSyncAttempts bounds the startup governance sync retries.
+const governanceSyncAttempts = 5
+
+// governanceSyncRetryDelay is 100ms doubling per attempt with ±50% jitter, so nodes that conflicted
+// once do not retry in lockstep.
+func governanceSyncRetryDelay(attempt int) time.Duration {
+	base := 100 * time.Millisecond << (attempt - 1)
+	return base/2 + time.Duration(rand.Int64N(int64(base)))
+}
+
+// governanceSyncCommittedError is a failure after the sync committed, which loadGovernanceConfig does
+// not retry.
+type governanceSyncCommittedError struct{ err error }
+
+func (e *governanceSyncCommittedError) Error() string { return e.err.Error() }
+func (e *governanceSyncCommittedError) Unwrap() error { return e.err }
+
+// readGovernanceConfigAfterSync reads memory back from the store once the sync has committed. Only the
+// read is retried, with the sync's attempt count and backoff, since the writes must not run twice.
+func readGovernanceConfigAfterSync(ctx context.Context, store configstore.ConfigStore) (*configstore.GovernanceConfig, error) {
+	for attempt := 1; ; attempt++ {
+		stored, err := store.GetGovernanceConfig(ctx)
+		if err == nil {
+			return stored, nil
+		}
+		if attempt >= governanceSyncAttempts {
+			return nil, &governanceSyncCommittedError{fmt.Errorf("failed to read governance config from store after the sync: %w", err)}
+		}
+		delay := governanceSyncRetryDelay(attempt)
+		logger.Warn("failed to read governance config after the sync (attempt %d of %d), retrying in %s: %v", attempt, governanceSyncAttempts, delay, err)
+		select {
+		case <-ctx.Done():
+			return nil, &governanceSyncCommittedError{fmt.Errorf("failed to read governance config from store after the sync: %w", ctx.Err())}
+		case <-time.After(delay):
+		}
+	}
+}
+
+// loadGovernanceConfigOnce runs one attempt of the governance sync: read the store, then merge the file
+// into it.
+func loadGovernanceConfigOnce(ctx context.Context, config *Config, configData *ConfigData) error {
+	if config.ConfigStore != nil && configData.Governance != nil {
+		// The merge reads the store inside its own transaction.
+		return mergeGovernanceConfig(ctx, config, configData, nil)
+	}
 	var governanceConfig *configstore.GovernanceConfig
 	var err error
 	// Checking from the store
@@ -3805,8 +4491,9 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	}
 
 	if governanceConfig != nil && configData.Governance != nil {
-		mergeGovernanceConfig(ctx, config, configData, governanceConfig)
+		return mergeGovernanceConfig(ctx, config, configData, governanceConfig)
 	}
+	return nil
 }
 
 func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governanceConfig *configstore.GovernanceConfig) error {
@@ -3978,14 +4665,95 @@ func entityIDSet[T any](existing []T, id func(T) string, toAdd []T) map[string]b
 	return set
 }
 
-// mergeGovernanceConfig merges governance config from file with store
-func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) {
+// mergeGovernanceConfig merges governance config from file with store. With a config store the snapshot
+// is read, and every write and delete made, in one transaction, and memory is read back from the store
+// after it commits; governanceConfig is then ignored. A store error is returned, not fatal, so the caller
+// can retry the sync; one from the read after the commit is retried here and is not retryable.
+func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) error {
+	if config.ConfigStore == nil {
+		if config.GovernanceConfig == nil {
+			config.GovernanceConfig = governanceConfig
+		}
+		afterCommit, err := syncGovernanceConfig(ctx, config, configData, governanceConfig, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		afterCommit()
+		return nil
+	}
+	var afterCommit func()
+	firstImport := false
+	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		snapshot, err := config.ConfigStore.GetGovernanceConfig(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("failed to read governance config from store: %w", err)
+		}
+		firstImport = snapshot == nil
+		locks := newGovernanceLimitLocks()
+		guard := &virtualKeyGuardAnswer{}
+		if snapshot != nil && configData.isConfigJSONSourceOfTruth() {
+			// The guard is asked once per sync, over the keys the file dropped. A key an entry without an id
+			// adopts by name is kept, not dropped, so it is never sent: a guard answer for it would keep the
+			// limits the file removes from it.
+			candidates := droppedVirtualKeys(snapshot.VirtualKeys, configData)
+			guard.resolve(ctx, config.ConfigStore, tx, candidates)
+			// Dropped keys whose name or value a file entry takes go before any write, so the replacement's
+			// insert does not hit the unique index; the rest wait for the prune, after the writes have moved
+			// what they own. The transaction keeps the delete and the writes all-or-nothing.
+			deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, snapshot, configData, candidates, guard.protected)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				if snapshot, err = config.ConfigStore.GetGovernanceConfig(ctx, tx); err != nil {
+					return fmt.Errorf("failed to read governance config from store: %w", err)
+				}
+			}
+		}
+		if snapshot == nil {
+			// Nothing stored yet: merge against an empty snapshot so the first import follows the same
+			// id normalization and persistence path.
+			snapshot = &configstore.GovernanceConfig{AuthConfig: configData.Governance.AuthConfig}
+		}
+		config.GovernanceConfig = snapshot
+		afterCommit, err = syncGovernanceConfig(ctx, config, configData, snapshot, tx, locks, guard)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	afterCommit()
+	// Memory is what the store holds, never assembled by hand: the writer derives rows (tiers, inline
+	// budgets) and deletes cascade, which a copy built from the file misses.
+	stored, err := readGovernanceConfigAfterSync(ctx, config.ConfigStore)
+	if err != nil {
+		return err
+	}
+	if stored == nil {
+		stored = &configstore.GovernanceConfig{}
+	}
+	// The file's auth config only on the first import, as in v2.9.2; loadAuthConfig settles it after.
+	if stored.AuthConfig == nil && firstImport {
+		stored.AuthConfig = configData.Governance.AuthConfig
+	}
+	config.GovernanceConfig = stored
+	return nil
+}
+
+// syncGovernanceConfig diffs the file against the stored snapshot and, inside tx, writes the changes and
+// prunes under source of truth. Without a config store tx is nil and only memory is merged. locks records
+// the limits tx has locked and guard the prune guard's answers so far. The returned func publishes what
+// must wait for the commit.
+func syncGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig, tx *gorm.DB, locks *governanceLimitLocks, guard *virtualKeyGuardAnswer) (func(), error) {
 	logger.Debug("merging governance config from config file with store")
 	// When config.json is the source of truth, file-present entities must be
 	// re-synced even when the stored ConfigHash still matches the file. The stored
 	// hash is not updated on UI/API edits, so a hash match cannot prove the DB row
 	// is unchanged; forcing the sync reverts UI drift back to the file values.
 	forceFileSync := configData.isConfigJSONSourceOfTruth()
+	// before keeps each changed owner's stored row, taken before the diff overwrites its snapshot entry:
+	// the limits it held are among those the sync may relink or delete.
+	before := &configstore.GovernanceConfig{}
 	// Merge Budgets by ID with hash comparison
 	budgetsToAdd := make([]configstoreTables.TableBudget, 0)
 	budgetsToUpdate := make([]configstoreTables.TableBudget, 0)
@@ -4089,6 +4857,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 					logger.Debug("config hash mismatch for customer %s, syncing from config file", newCustomer.ID)
 					configData.Governance.Customers[i].ConfigHash = fileCustomerHash
 					customersToUpdate = append(customersToUpdate, configData.Governance.Customers[i])
+					before.Customers = append(before.Customers, existingCustomer)
 					governanceConfig.Customers[j] = configData.Governance.Customers[i]
 				} else {
 					logger.Debug("config hash matches for customer %s, keeping DB config", newCustomer.ID)
@@ -4129,6 +4898,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 					logger.Debug("config hash mismatch for team %s, syncing from config file", newTeam.ID)
 					configData.Governance.Teams[i].ConfigHash = fileTeamHash
 					teamsToUpdate = append(teamsToUpdate, configData.Governance.Teams[i])
+					before.Teams = append(before.Teams, existingTeam)
 					governanceConfig.Teams[j] = configData.Governance.Teams[i]
 				} else {
 					logger.Debug("config hash matches for team %s, keeping DB config", newTeam.ID)
@@ -4160,6 +4930,8 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			continue
 		}
 		configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+		// Hashed as written; from here on the key's relay access is one list.
+		configData.Governance.VirtualKeys[i].PromoteDeprecatedRelayGrants()
 		// Preparing hash
 		found := false
 		for j, existingVirtualKey := range governanceConfig.VirtualKeys {
@@ -4241,6 +5013,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
 					}
 					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
+					before.VirtualKeys = append(before.VirtualKeys, existingVirtualKey)
 					governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
 				} else {
 					logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
@@ -4475,6 +5248,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 				if forceFileSync || existingModelConfig.ConfigHash != fileModelConfigHash {
 					logger.Debug("config hash mismatch for model config %s, syncing from config file", newModelConfig.ID)
 					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
+					before.ModelConfigs = append(before.ModelConfigs, existingModelConfig)
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				} else {
 					logger.Debug("config hash matches for model config %s, keeping DB config", newModelConfig.ID)
@@ -4494,6 +5268,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 				// from the file and revert what the dashboard changed.
 				if forceFileSync || adoptedHash != fileModelConfigHash {
 					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
+					before.ModelConfigs = append(before.ModelConfigs, governanceConfig.ModelConfigs[j])
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				}
 			} else {
@@ -4522,6 +5297,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 				if existingProviderGovHash != fileProviderGovHash {
 					logger.Debug("config hash mismatch for provider governance %s, syncing from config file", newProvider.Name)
 					providersToUpdate = append(providersToUpdate, configData.Governance.Providers[i])
+					before.Providers = append(before.Providers, existingProvider)
 					governanceConfig.Providers[j] = configData.Governance.Providers[i]
 				} else {
 					logger.Debug("config hash matches for provider governance %s, keeping DB config", newProvider.Name)
@@ -4533,7 +5309,8 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			providersToAdd = append(providersToAdd, configData.Governance.Providers[i])
 		}
 	}
-	// Add merged items to config
+	// Snapshot plus adds, which the prune's keep-set reads under source of truth. With a store, memory is
+	// replaced by the read-back after commit.
 	config.GovernanceConfig.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
 	config.GovernanceConfig.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
 	config.GovernanceConfig.Customers = append(governanceConfig.Customers, customersToAdd...)
@@ -4558,13 +5335,34 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	if config.ConfigStore == nil && complexityAnalyzerConfigToUpdate != nil {
 		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
+	// Taken before the writes, which strip inline budgets from the change sets in place.
+	changed := &configstore.GovernanceConfig{
+		Budgets:      slices.Concat(budgetsToAdd, budgetsToUpdate),
+		RateLimits:   slices.Concat(rateLimitsToAdd, rateLimitsToUpdate),
+		Customers:    slices.Concat(customersToAdd, customersToUpdate),
+		Teams:        slices.Concat(teamsToAdd, teamsToUpdate),
+		VirtualKeys:  slices.Concat(virtualKeysToAdd, virtualKeysToUpdate),
+		ModelConfigs: slices.Concat(modelConfigsToAdd, modelConfigsToUpdate),
+		Providers:    slices.Concat(providersToAdd, providersToUpdate),
+	}
+	// Calendar alignment the writes switch on is applied after them, prune included. Nothing can switch on
+	// when nothing is written. The ids examined are those the sync locks, as only those can change owner.
+	var alignmentBefore *limitAlignment
+	if config.ConfigStore != nil && hasChanges {
+		budgetIDs, rateLimitIDs := governanceSyncLockSet(forceFileSync, config.GovernanceConfig, configData.Governance, changed, before, nil)
+		var err error
+		if alignmentBefore, err = readLimitAlignmentBefore(ctx, tx, configData.Governance, budgetIDs, rateLimitIDs); err != nil {
+			return nil, err
+		}
+	}
+	var fileSync *GovernanceFileSync
 	if config.ConfigStore != nil && hasChanges {
 		// Taken before the write, which strips the customers' inline budgets in place.
-		fileSync := GovernanceFileSync{
+		fileSync = &GovernanceFileSync{
 			Teams:     append(append([]configstoreTables.TableTeam{}, teamsToAdd...), teamsToUpdate...),
 			Customers: append(append([]configstoreTables.TableCustomer{}, customersToAdd...), customersToUpdate...),
 		}
-		err := updateGovernanceConfigInStore(ctx, config,
+		err := updateGovernanceConfigInStore(ctx, config, tx, locks, changed, before,
 			budgetsToAdd, budgetsToUpdate,
 			rateLimitsToAdd, rateLimitsToUpdate,
 			customersToAdd, customersToUpdate,
@@ -4577,32 +5375,42 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			complexityAnalyzerConfigToUpdate,
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
-			configData.Governance)
+			configData.Governance,
+			alignmentBefore)
 		if err != nil {
-			logger.Fatal("failed to sync governance config: %v", err)
-		}
-		config.GovernanceFileSync = fileSync
-	}
-
-	// Sync pricing overrides into the model catalog in one batch to avoid
-	// rebuilding the lookup map on every iteration.
-	if config.ModelCatalog != nil {
-		rows := make([]*configstoreTables.TablePricingOverride, 0, len(pricingOverridesToAdd)+len(pricingOverridesToUpdate))
-		for i := range pricingOverridesToAdd {
-			rows = append(rows, &pricingOverridesToAdd[i])
-		}
-		for i := range pricingOverridesToUpdate {
-			rows = append(rows, &pricingOverridesToUpdate[i])
-		}
-		if len(rows) > 0 {
-			if err := config.ModelCatalog.UpsertPricingOverrides(rows...); err != nil {
-				logger.Error("failed to upsert pricing overrides into model catalog: %v", err)
-			}
+			return nil, err
 		}
 	}
 	if configData.isConfigJSONSourceOfTruth() {
-		pruneGovernanceConfigToFile(ctx, config, configData)
+		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks, guard); err != nil {
+			return nil, fmt.Errorf("failed to prune governance config: %w", err)
+		}
 	}
+	if alignmentBefore != nil {
+		if err := adoptCalendarAlignmentSwitchedOn(ctx, tx, alignmentBefore, time.Now()); err != nil {
+			return nil, err
+		}
+	}
+
+	pricingRows := make([]*configstoreTables.TablePricingOverride, 0, len(pricingOverridesToAdd)+len(pricingOverridesToUpdate))
+	for i := range pricingOverridesToAdd {
+		pricingRows = append(pricingRows, &pricingOverridesToAdd[i])
+	}
+	for i := range pricingOverridesToUpdate {
+		pricingRows = append(pricingRows, &pricingOverridesToUpdate[i])
+	}
+	return func() {
+		if fileSync != nil {
+			config.GovernanceFileSync = *fileSync
+		}
+		// Sync pricing overrides into the model catalog in one batch to avoid
+		// rebuilding the lookup map on every iteration.
+		if config.ModelCatalog != nil && len(pricingRows) > 0 {
+			if err := config.ModelCatalog.UpsertPricingOverrides(pricingRows...); err != nil {
+				logger.Error("failed to upsert pricing overrides into model catalog: %v", err)
+			}
+		}
+	}, nil
 }
 
 // planComplexityAnalyzerConfigUpdate applies config.json complexity analyzer
@@ -4621,7 +5429,7 @@ func planComplexityAnalyzerConfigUpdate(config *Config, configData *ConfigData) 
 		config.GovernanceConfig = &configstore.GovernanceConfig{}
 	}
 
-	fileConfig, fileAsWritten, fileHashes, ok := complexityAnalyzerConfigFromFile(configData)
+	fileConfig, fileAsWritten, fileHashes, ok := complexityAnalyzerConfigFromFile("complexity analyzer config", configData.Governance.ComplexityAnalyzerConfig)
 	if !ok {
 		return nil
 	}
@@ -4648,24 +5456,23 @@ func planComplexityAnalyzerConfigUpdate(config *Config, configData *ConfigData) 
 	return merged
 }
 
-// complexityAnalyzerConfigFromFile validates the file-backed analyzer config and
-// returns the normalized config (what source-of-truth mode persists), the file as
+// complexityAnalyzerConfigFromFile validates a file-backed analyzer config (label
+// names it in logs) and returns the normalized config (what source-of-truth mode persists), the file as
 // written (what the split-mode merge reads), and the canonical section hashes used
 // to detect whether config.json changed. Hashes and the merge take presence from
 // the file as written: GenerateComplexityAnalyzerConfigHashes and
 // MergeComplexityAnalyzerConfigByHashes treat an omitted classifier, decision or
 // semantic section as "no opinion", and normalizing first would hand them a default
 // classifier, hash it, and then apply it over the one chosen in the dashboard.
-func complexityAnalyzerConfigFromFile(configData *ConfigData) (normalized, asWritten *configstore.ComplexityAnalyzerConfig, hashes configstore.ComplexityAnalyzerConfigHashes, ok bool) {
-	raw := configData.Governance.ComplexityAnalyzerConfig
+func complexityAnalyzerConfigFromFile(label string, raw *configstore.ComplexityAnalyzerConfig) (normalized, asWritten *configstore.ComplexityAnalyzerConfig, hashes configstore.ComplexityAnalyzerConfigHashes, ok bool) {
 	fileConfig, err := complexity.ValidateAndNormalize(raw)
 	if err != nil {
-		logger.Error("invalid complexity analyzer config in config file: %v", err)
+		logger.Error("invalid %s in config file: %v", label, err)
 		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
 	}
 	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(raw)
 	if err != nil {
-		logger.Warn("failed to generate complexity analyzer config hashes: %v", err)
+		logger.Warn("failed to generate %s hashes: %v", label, err)
 		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
 	}
 	fileConfig.ConfigHashes = fileHashes
@@ -4690,18 +5497,19 @@ func mergeComplexityAnalyzerConfigFromFile(current, fileConfig *configstore.Comp
 // registers one so keys attached to a user who holds an access profile are never
 // pruned - those keys are materialised from the access profile, not authored in
 // config.json, and deleting them revokes live access. It takes the store because it
-// runs inside LoadConfig, before any wrapper around the store exists. Nil in OSS
-// (nothing to guard).
-type VirtualKeyPruneGuard func(ctx context.Context, store configstore.ConfigStore, virtualKeyIDs []string) (map[string]bool, error)
+// runs inside LoadConfig, before any wrapper around the store exists, and the sync's
+// transaction tx, which it should read through. It is called once per sync, at the
+// start of the transaction before any write, and its answer serves both the early
+// delete and the prune. Nil in OSS (nothing to guard).
+type VirtualKeyPruneGuard func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, virtualKeyIDs []string) (map[string]bool, error)
 
 var (
 	virtualKeyPruneGuardMu sync.RWMutex
 	virtualKeyPruneGuard   VirtualKeyPruneGuard
 )
 
-// RegisterVirtualKeyPruneGuard installs the guard consulted by
-// pruneGovernanceConfigToFile before deleting virtual keys. Must be called before
-// LoadConfig.
+// RegisterVirtualKeyPruneGuard installs the guard consulted, inside the sync's
+// transaction, before config.json deletes virtual keys. Must be called before LoadConfig.
 func RegisterVirtualKeyPruneGuard(fn VirtualKeyPruneGuard) {
 	virtualKeyPruneGuardMu.Lock()
 	virtualKeyPruneGuard = fn
@@ -4711,8 +5519,9 @@ func RegisterVirtualKeyPruneGuard(fn VirtualKeyPruneGuard) {
 // GovernanceLimitPruneGuard reports which of the candidate budgets and rate limits must survive the
 // source_of_truth config.json prune although governance.budgets and governance.rate_limits do not
 // declare them: rows another owner holds, such as the enterprise build's access profiles, which their
-// own section of config.json governs. Any error keeps every candidate for this boot.
-type GovernanceLimitPruneGuard func(ctx context.Context, store configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (budgets, rateLimits map[string]bool, err error)
+// own section of config.json governs. It reads through tx, the sync's transaction. Any error keeps
+// every candidate for this boot.
+type GovernanceLimitPruneGuard func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (budgets, rateLimits map[string]bool, err error)
 
 var (
 	governanceLimitPruneGuardMu sync.RWMutex
@@ -4758,19 +5567,164 @@ func runConfigStoreReadyHook(ctx context.Context, store configstore.ConfigStore)
 	hook(ctx, store)
 }
 
+// droppedVirtualKeys lists the stored virtual keys config.json drops: prune candidates other than those
+// an entry without an id takes over by name later in the sync.
+func droppedVirtualKeys(stored []configstoreTables.TableVirtualKey, configData *ConfigData) []string {
+	adopted := virtualKeysAdoptedByName(stored, configData.Governance.VirtualKeys)
+	return slices.DeleteFunc(virtualKeyPruneCandidates(stored, configData), func(id string) bool { return adopted[id] })
+}
+
+// deleteDroppedVirtualKeys deletes, under source of truth and before the sync writes any key, the dropped
+// keys (droppedVirtualKeys) not in protected, the guard's answer, whose name or value a file entry with
+// another id takes, and reports whether it deleted any. Other dropped keys are left to the prune, since
+// deleting them now would cascade to model configs and limits the writes may still move. It locks the
+// governance limits first, in the order every writer uses, as the sync locks them all under source of truth.
+func deleteDroppedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, locks *governanceLimitLocks, stored *configstore.GovernanceConfig, configData *ConfigData, dropped []string, protected map[string]bool) (bool, error) {
+	colliding := virtualKeysTakenByFile(stored.VirtualKeys, configData.Governance.VirtualKeys)
+	candidates := slices.DeleteFunc(slices.Clone(dropped), func(id string) bool { return protected[id] || !colliding[id] })
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	budgetIDs, rateLimitIDs := governanceLimitIDs(stored, configData.Governance)
+	if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
+		return false, err
+	}
+	deleted, err := deleteUnprotectedVirtualKeys(ctx, store, tx, candidates, protected)
+	return len(deleted) > 0, err
+}
+
+// virtualKeysTakenByFile returns the stored keys whose name, or value hash, a file entry with a different id
+// also has, so inserting that entry would hit the unique name or value index. The file value is resolved and
+// hashed as the insert does; one without the key prefix is replaced by a generated value and cannot collide,
+// and one whose secret reference does not resolve is not written at all.
+func virtualKeysTakenByFile(stored, file []configstoreTables.TableVirtualKey) map[string]bool {
+	taken := map[string]bool{}
+	for _, f := range file {
+		// The key writer skips an entry whose secret reference does not resolve, so it takes nothing.
+		if f.Value.IsFromSecret() && f.Value.GetValue() == "" {
+			continue
+		}
+		valueHash := ""
+		if v := f.Value.GetValue(); v != "" && strings.HasPrefix(v, governance.VirtualKeyPrefix) {
+			valueHash = encrypt.HashSHA256(v)
+		}
+		for _, s := range stored {
+			if s.ID == f.ID {
+				continue
+			}
+			if f.Name != "" && s.Name == f.Name {
+				taken[s.ID] = true
+				continue
+			}
+			if valueHash == "" {
+				continue
+			}
+			storedHash := s.ValueHash
+			if storedHash == "" {
+				if v := s.Value.GetValue(); v != "" {
+					storedHash = encrypt.HashSHA256(v)
+				}
+			}
+			if storedHash == valueHash {
+				taken[s.ID] = true
+			}
+		}
+	}
+	return taken
+}
+
+// deleteUnprotectedVirtualKeys deletes the given virtual keys inside tx, skipping those in protected, and
+// returns the ids it deleted. Both the early delete and the prune use it, so they agree on what goes.
+func deleteUnprotectedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, vkIDs []string, protected map[string]bool) ([]string, error) {
+	var deleted []string
+	for _, vkID := range vkIDs {
+		if protected[vkID] {
+			logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
+			continue
+		}
+		if err := store.DeleteVirtualKey(ctx, vkID, tx); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return deleted, fmt.Errorf("virtual key %s was deleted after the sync read the store: %w", vkID, errGovernanceStoreChanged)
+			}
+			return deleted, fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
+		}
+		deleted = append(deleted, vkID)
+	}
+	return deleted, nil
+}
+
+// virtualKeysAdoptedByName returns the stored keys that file entries without an id take over, by the merge's
+// rule: such an entry adopts the first stored key with its name.
+func virtualKeysAdoptedByName(stored, file []configstoreTables.TableVirtualKey) map[string]bool {
+	adopted := map[string]bool{}
+	for _, vk := range file {
+		if vk.ID != "" {
+			continue
+		}
+		for _, s := range stored {
+			if s.Name == vk.Name {
+				adopted[s.ID] = true
+				break
+			}
+		}
+	}
+	return adopted
+}
+
+// virtualKeyGuardAnswer is the prune guard's answer within one sync: the ids it was asked about and those
+// it protects.
+type virtualKeyGuardAnswer struct {
+	asked     map[string]bool
+	protected map[string]bool
+}
+
+// resolve asks the guard about the candidates it has not been asked about yet, inside tx, and adds its
+// answer. The sync asks once up front; the prune asks again only for a key that was not a candidate then.
+func (a *virtualKeyGuardAnswer) resolve(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, candidates []string) {
+	var fresh []string
+	for _, id := range candidates {
+		if !a.asked[id] {
+			fresh = append(fresh, id)
+		}
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	if a.asked == nil {
+		a.asked = make(map[string]bool, len(fresh))
+	}
+	for _, id := range fresh {
+		a.asked[id] = true
+	}
+	for id, keep := range resolveProtectedVirtualKeys(ctx, store, tx, fresh) {
+		if !keep {
+			continue
+		}
+		if a.protected == nil {
+			a.protected = map[string]bool{}
+		}
+		a.protected[id] = true
+	}
+}
+
 // resolveProtectedVirtualKeys asks the registered guard which of the virtual keys
-// missing from config.json must be kept. Resolved before the prune transaction
-// opens, since the guard reads through the store's own connection. A guard error
+// missing from config.json must be kept. The guard reads through the sync's
+// transaction tx, in a savepoint so a failed query does not abort it. A guard error
 // protects every candidate: deleting keys we cannot classify is unrecoverable,
 // while keeping a stale key is fixed by the next reload.
-func resolveProtectedVirtualKeys(ctx context.Context, store configstore.ConfigStore, candidates []string) map[string]bool {
+func resolveProtectedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, candidates []string) map[string]bool {
 	virtualKeyPruneGuardMu.RLock()
 	guard := virtualKeyPruneGuard
 	virtualKeyPruneGuardMu.RUnlock()
 	if guard == nil || len(candidates) == 0 {
 		return nil
 	}
-	protected, err := guard(ctx, store, candidates)
+	var protected map[string]bool
+	err := configstore.RunInSavepoint(ctx, tx, "bifrost_vk_prune_guard", func() error {
+		var err error
+		protected, err = guard(ctx, store, tx, candidates)
+		return err
+	})
 	if err != nil {
 		logger.Error("failed to resolve protected virtual keys, skipping virtual key pruning: %v", err)
 		protected = make(map[string]bool, len(candidates))
@@ -4899,28 +5853,29 @@ func virtualKeyTierIndex(stored []configstoreTables.TableModelConfig, declared c
 	return 0, false
 }
 
-// providerConfigTiers maps each stored provider config id to the tier it belongs to. The second
-// result is false when the mapping is unknown, which must not be read as "nothing is declared".
-func providerConfigTiers(ctx context.Context, store configstore.ConfigStore) (map[uint]string, bool) {
+// providerConfigTiers maps each stored provider config id to the tier it belongs to, read through the
+// sync's transaction so provider configs it created are included. The second result is false when the
+// mapping is unknown, which must not be read as "nothing is declared".
+func providerConfigTiers(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB) (map[uint]string, bool, error) {
 	tiers := map[uint]string{}
-	if store == nil || store.DB() == nil {
-		return tiers, false
+	if store == nil || tx == nil {
+		return tiers, false, nil
 	}
 	var rows []struct {
 		ID           uint
 		VirtualKeyID string
 		Provider     string
 	}
-	if err := store.DB().WithContext(ctx).
+	// A failed read inside the transaction aborts it on Postgres, so it is returned for the sync to retry.
+	if err := tx.WithContext(ctx).
 		Model(&configstoreTables.TableVirtualKeyProviderConfig{}).
 		Select("id", "virtual_key_id", "provider").Find(&rows).Error; err != nil {
-		logger.Warn("failed to read provider configs, so no tier is pruned this boot: %v", err)
-		return tiers, false
+		return nil, false, fmt.Errorf("failed to read provider configs: %w", err)
 	}
 	for _, row := range rows {
 		tiers[row.ID] = row.VirtualKeyID + "\x00" + row.Provider
 	}
-	return tiers, true
+	return tiers, true, nil
 }
 
 // virtualKeyLimitModelConfigs names the tiers holding limits config.json declares, which the prune keeps.
@@ -4992,10 +5947,10 @@ func virtualKeyLimitModelConfigs(existing *configstore.GovernanceConfig, configD
 //     (markInlineGovernanceLimits)
 //   - whatever the registered GovernanceLimitPruneGuard claims, such as an access profile's rows
 //
-// Resolved before the prune transaction opens, since the guard reads through the store's own
-// connection. A guard error keeps every candidate this boot: the rows are left for the next boot to
-// prune rather than deleted while something may still use them.
-func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, existing *configstore.GovernanceConfig, configData *ConfigData, protected map[string]bool, tierOfProviderConfig map[uint]string, tiersKnown bool) (budgets, rateLimits map[string]bool) {
+// The guard reads through the sync's transaction tx, in a savepoint so a failed query does not abort
+// it. A guard error keeps every candidate this boot: the rows are left for the next boot to prune
+// rather than deleted while something may still use them.
+func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, existing *configstore.GovernanceConfig, configData *ConfigData, protected map[string]bool, tierOfProviderConfig map[uint]string, tiersKnown bool) (budgets, rateLimits map[string]bool) {
 	budgets, rateLimits = map[string]bool{}, map[string]bool{}
 	ownedByKeptModelConfig := virtualKeyLimitModelConfigs(existing, configData, protected, tierOfProviderConfig, tiersKnown)
 	for _, mc := range existing.ModelConfigs {
@@ -5045,7 +6000,12 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 	if guard == nil || (len(budgetCandidates) == 0 && len(rateLimitCandidates) == 0) {
 		return budgets, rateLimits
 	}
-	guardedBudgets, guardedRateLimits, err := guard(ctx, store, budgetCandidates, rateLimitCandidates)
+	var guardedBudgets, guardedRateLimits map[string]bool
+	err := configstore.RunInSavepoint(ctx, tx, "bifrost_limit_prune_guard", func() error {
+		var err error
+		guardedBudgets, guardedRateLimits, err = guard(ctx, store, tx, budgetCandidates, rateLimitCandidates)
+		return err
+	})
 	if err != nil {
 		logger.Error("failed to resolve which budgets and rate limits are owned outside config.json, skipping their pruning this boot: %v", err)
 		guardedBudgets, guardedRateLimits = map[string]bool{}, map[string]bool{}
@@ -5403,23 +6363,38 @@ func dropRoutingRulePriorityConflicts(
 	return keptAdds, keptUpdates
 }
 
-// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
-func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) {
+// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections, as the last
+// step of the sync's transaction tx. guard holds the prune guard's answers, resolved at the start of the
+// sync in tx. Its error is returned so the caller can retry the sync.
+func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData, tx *gorm.DB, locks *governanceLimitLocks, guard *virtualKeyGuardAnswer) error {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
-		return
+		return nil
 	}
 	logger.Debug("source_of_truth=config.json: pruning governance rows not present in config file")
-	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore,
-		virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData))
+	if guard == nil {
+		guard = &virtualKeyGuardAnswer{}
+	}
+	// Usually already answered. A name-matched entry that ended up without an id leaves its key a
+	// candidate the start of the sync did not ask about, so only such keys are asked here.
+	pruneCandidates := virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData)
+	guard.resolve(ctx, config.ConfigStore, tx, pruneCandidates)
+	protected := guard.protected
 	// From the store: the merged entries came from the file, which carries no provider-config ids.
-	tierOfProviderConfig, tiersKnown := providerConfigTiers(ctx, config.ConfigStore)
-	keepBudgets, keepRateLimits := governanceLimitsToKeep(ctx, config.ConfigStore, config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
+	tierOfProviderConfig, tiersKnown, err := providerConfigTiers(ctx, config.ConfigStore, tx)
+	if err != nil {
+		return err
+	}
+	keepBudgets, keepRateLimits := governanceLimitsToKeep(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
 	budgetIDsInConfigJSON := declaredBudgetIDs(configData.Governance.Budgets)
 	pruneDeclarations := declarationsInFile(configData.Governance)
 	prunedFileModelConfigIDs := pruneDeclarations.modelConfigIDs
 	prunedFileRateLimitIDs := pruneDeclarations.rateLimitIDs
 	prunedFileTiers := pruneDeclarations.tiers
-	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	err = func() error {
+		budgetIDs, rateLimitIDs := governanceLimitIDs(config.GovernanceConfig, configData.Governance)
+		if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
+			return err
+		}
 		if configData.governanceSectionPresent("virtual_keys") {
 			keep := make(map[string]bool, len(configData.Governance.VirtualKeys))
 			for i := range configData.Governance.VirtualKeys {
@@ -5436,24 +6411,10 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", vk.ID, err)
 				}
 			}
-			for _, vkID := range virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData) {
-				if protected[vkID] {
-					logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
-					continue
-				}
-				if err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
-					return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
-				}
+			// The dropped keys no file entry collides with, plus a name-adopted key whose entry kept no id.
+			if _, err := deleteUnprotectedVirtualKeys(ctx, config.ConfigStore, tx, pruneCandidates, protected); err != nil {
+				return err
 			}
-			// Guarded keys survive in the DB, so they must survive in memory too -
-			// the governance store is seeded from this slice.
-			nextVKs := append([]configstoreTables.TableVirtualKey(nil), configData.Governance.VirtualKeys...)
-			for _, existing := range config.GovernanceConfig.VirtualKeys {
-				if protected[existing.ID] && !keep[existing.ID] {
-					nextVKs = append(nextVKs, existing)
-				}
-			}
-			config.GovernanceConfig.VirtualKeys = nextVKs
 		}
 		// Routing rules are pruned in mergeGovernanceConfig instead, where the deletes can run
 		// in the same transaction as the inserts and before them.
@@ -5469,7 +6430,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.PricingOverrides = configData.Governance.PricingOverrides
 		}
 		if configData.governanceSectionPresent("model_configs") {
 			keep := make(map[string]bool, len(configData.Governance.ModelConfigs))
@@ -5477,20 +6437,17 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 				keep[row.ID] = true
 			}
 			keyLimits := virtualKeyLimitModelConfigs(config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
-			nextModelConfigs := append([]configstoreTables.TableModelConfig(nil), configData.Governance.ModelConfigs...)
 			for _, existing := range config.GovernanceConfig.ModelConfigs {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if !fileManagedModelConfigScope(existing.Scope) || keyLimits[existing.ID] {
-					nextModelConfigs = append(nextModelConfigs, existing)
 					continue
 				}
 				if err := config.ConfigStore.DeleteModelConfig(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 					return fmt.Errorf("failed to delete model config %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.ModelConfigs = nextModelConfigs
 		}
 		if configData.governanceSectionPresent("teams") {
 			keep := make(map[string]bool, len(configData.Governance.Teams))
@@ -5504,7 +6461,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.Teams = configData.Governance.Teams
 		}
 		if configData.governanceSectionPresent("customers") {
 			keep := make(map[string]bool, len(configData.Governance.Customers))
@@ -5518,7 +6474,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.Customers = configData.Governance.Customers
 		}
 		if configData.governanceSectionPresent("providers") {
 			keep := make(map[string]configstoreTables.TableProvider, len(configData.Governance.Providers))
@@ -5536,40 +6491,34 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to clear provider governance mapping for %s: %w", existing.Name, err)
 				}
 			}
-			config.GovernanceConfig.Providers = configData.Governance.Providers
 		}
 		if configData.governanceSectionPresent("budgets") {
 			keep := make(map[string]bool, len(configData.Governance.Budgets))
 			for _, row := range configData.Governance.Budgets {
 				keep[row.ID] = true
 			}
-			nextBudgets := append([]configstoreTables.TableBudget(nil), configData.Governance.Budgets...)
 			for _, existing := range config.GovernanceConfig.Budgets {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if keepBudgets[existing.ID] {
-					nextBudgets = append(nextBudgets, existing)
 					continue
 				}
 				if err := config.ConfigStore.DeleteBudget(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 					return fmt.Errorf("failed to delete budget %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.Budgets = nextBudgets
 		}
 		if configData.governanceSectionPresent("rate_limits") {
 			keep := make(map[string]bool, len(configData.Governance.RateLimits))
 			for _, row := range configData.Governance.RateLimits {
 				keep[row.ID] = true
 			}
-			nextRateLimits := append([]configstoreTables.TableRateLimit(nil), configData.Governance.RateLimits...)
 			for _, existing := range config.GovernanceConfig.RateLimits {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if keepRateLimits[existing.ID] {
-					nextRateLimits = append(nextRateLimits, existing)
 					continue
 				}
 				if err := tx.Exec(
@@ -5582,21 +6531,22 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to delete rate limit %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.RateLimits = nextRateLimits
 		}
 		return nil
-	})
-	if err != nil {
-		logger.Fatal("failed to prune governance config: %v", err)
-	}
+	}()
+	return err
 }
 
-// updateGovernanceConfigInStore updates governance config items in the store. governanceInConfigJSON is
+// updateGovernanceConfigInStore updates governance config items in the store, inside the sync's
+// transaction tx. governanceInConfigJSON is
 // everything config.json declares, changed or not, which decides what a governed key owns and which
 // limits the file states for each virtual key tier.
 func updateGovernanceConfigInStore(
 	ctx context.Context,
 	config *Config,
+	tx *gorm.DB,
+	locks *governanceLimitLocks,
+	changed, before *configstore.GovernanceConfig,
 	budgetsToAdd []configstoreTables.TableBudget,
 	budgetsToUpdate []configstoreTables.TableBudget,
 	rateLimitsToAdd []configstoreTables.TableRateLimit,
@@ -5620,9 +6570,10 @@ func updateGovernanceConfigInStore(
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
+	alignmentBefore *limitAlignment,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
-	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	err := func() error {
 		// Owner-scoped budgets require owner rows to exist first:
 		// - team_id -> governance_teams
 		// - virtual_key_id -> governance_virtual_keys
@@ -5637,73 +6588,75 @@ func updateGovernanceConfigInStore(
 		pendingProviderConfigBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingCustomerBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingVKLimits := make([]virtualKeyTierState, 0)
-		// Read from the file rather than the change sets, which hold only what changed.
-		declarations := declarationsInFile(governanceInConfigJSON)
-		fileModelConfigIDs := declarations.modelConfigIDs
-		fileRateLimitIDs := declarations.rateLimitIDs
-		fileTiers := declarations.tiers
-
 		// Which teams, customers and virtual keys an access profile governs, settled before the first
 		// limit is written: the rate-limit rows below are shared by id, so a governed entity's row has
-		// to be known before the file's version of it is applied.
+		// to be known before the file's version of it is applied. It only reads, so it runs before the
+		// lock, which takes the rate limits governed owners keep too.
 		governed, err := governedEntitiesInConfig(ctx, config, tx, isConfigJSONSourceOfTruth,
 			rateLimitsToAdd, rateLimitsToUpdate, customersToAdd, customersToUpdate, teamsToAdd, teamsToUpdate,
 			governanceInConfigJSON, virtualKeysToAdd, virtualKeysToUpdate, budgetsToAdd, budgetsToUpdate, modelConfigsToAdd, modelConfigsToUpdate)
 		if err != nil {
 			return err
 		}
+		budgetIDs, rateLimitIDs := governanceSyncLockSet(isConfigJSONSourceOfTruth, config.GovernanceConfig, governanceInConfigJSON,
+			changed, before, governed.preservedRateLimitIDs())
+		if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
+			return err
+		}
+		// The links governed owners keep are read only now, with the owners locked, so their alignment
+		// joins the set compared after the writes; a link changed since the snapshot is then seen too.
+		if err := alignmentBefore.addRateLimits(ctx, tx, governed.preservedRateLimitIDs()); err != nil {
+			return err
+		}
+		// Read from the file rather than the change sets, which hold only what changed.
+		declarations := declarationsInFile(governanceInConfigJSON)
+		fileModelConfigIDs := declarations.modelConfigIDs
+		fileRateLimitIDs := declarations.rateLimitIDs
+		fileTiers := declarations.tiers
 
-		// Create budgets
+		// Budgets with no owner, or a model config owner, are written in the sorted pass after teams.
+		pendingStandaloneBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
+		pendingStandaloneBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		for _, budget := range budgetsToAdd {
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budget.TeamID != nil {
+			switch {
+			case budget.TeamID != nil:
 				pendingTeamBudgetsToAdd = append(pendingTeamBudgetsToAdd, budget)
-				continue
-			}
-			if budget.VirtualKeyID != nil {
+			case budget.VirtualKeyID != nil:
 				pendingVirtualKeyBudgetsToAdd = append(pendingVirtualKeyBudgetsToAdd, budget)
-				continue
-			}
-			if budget.ProviderConfigID != nil {
+			case budget.ProviderConfigID != nil:
 				pendingProviderConfigBudgetsToAdd = append(pendingProviderConfigBudgetsToAdd, budget)
-				continue
-			}
-			if budget.CustomerID != nil {
+			case budget.CustomerID != nil:
 				pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, budget)
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+			default:
+				pendingStandaloneBudgetsToAdd = append(pendingStandaloneBudgetsToAdd, budget)
 			}
 		}
-
-		// Update budgets (config.json changed)
 		for _, budget := range budgetsToUpdate {
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budget.TeamID != nil {
+			switch {
+			case budget.TeamID != nil:
 				pendingTeamBudgetsToUpdate = append(pendingTeamBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.VirtualKeyID != nil {
+			case budget.VirtualKeyID != nil:
 				pendingVirtualKeyBudgetsToUpdate = append(pendingVirtualKeyBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.ProviderConfigID != nil {
+			case budget.ProviderConfigID != nil:
 				pendingProviderConfigBudgetsToUpdate = append(pendingProviderConfigBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.CustomerID != nil {
+			case budget.CustomerID != nil:
 				pendingCustomerBudgetsToUpdate = append(pendingCustomerBudgetsToUpdate, budget)
-				continue
-			}
-			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
+			default:
+				pendingStandaloneBudgetsToUpdate = append(pendingStandaloneBudgetsToUpdate, budget)
 			}
 		}
+
+		// Rate limits in id order, the order the usage dump locks them in.
+		rateLimitsToAdd = slices.Clone(rateLimitsToAdd)
+		slices.SortStableFunc(rateLimitsToAdd, func(a, b configstoreTables.TableRateLimit) int { return strings.Compare(a.ID, b.ID) })
+		rateLimitsToUpdate = slices.Clone(rateLimitsToUpdate)
+		slices.SortStableFunc(rateLimitsToUpdate, func(a, b configstoreTables.TableRateLimit) int { return strings.Compare(a.ID, b.ID) })
 
 		// Create rate limits
 		for _, rateLimit := range rateLimitsToAdd {
@@ -5790,9 +6743,11 @@ func updateGovernanceConfigInStore(
 						pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, customer.Budgets[j])
 					}
 				}
-				// Delete stale budgets one by one — mirrors the team/VK reconcile pattern.
+				// Delete stale budgets one by one — mirrors the team/VK reconcile pattern. A budget
+				// governance.budgets declares is not stale: the customer links it by budget_id, and the
+				// budget pass below rewrites it.
 				for _, existingID := range existingIDs {
-					if !desiredSet[existingID] {
+					if !desiredSet[existingID] && !budgetIDsInConfigJSON[existingID] {
 						if err := config.ConfigStore.DeleteBudget(ctx, existingID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 							return fmt.Errorf("failed to delete stale budget %s for customer %s: %w", existingID, customer.ID, err)
 						}
@@ -5802,37 +6757,6 @@ func updateGovernanceConfigInStore(
 			customer.Budgets = nil
 			if err := config.ConfigStore.UpdateCustomer(ctx, customer, tx); err != nil {
 				return fmt.Errorf("failed to update customer %s: %w", customer.ID, err)
-			}
-		}
-
-		// Link budget_id references: validate ownership and set customer_id.
-		// For adds: verify the budget is unowned before taking it.
-		// For updates: also clear any stale link from the old budget_id.
-		for _, customer := range customersToAdd {
-			if governed.customers[customer.ID] || customer.BudgetID == nil {
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, false); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
-			}
-		}
-		for _, customer := range customersToUpdate {
-			// A governed customer keeps the links it has. Falling through would take the branch below on
-			// the file's silence and unlink the budgets the profile's arrival left in place.
-			if governed.customers[customer.ID] {
-				continue
-			}
-			if customer.BudgetID == nil {
-				// budget_id removed — unlink any budget previously owned via this path.
-				if err := tx.Model(&configstoreTables.TableBudget{}).
-					Where("customer_id = ?", customer.ID).
-					UpdateColumn("customer_id", nil).Error; err != nil {
-					return fmt.Errorf("failed to unlink stale budgets from customer %s: %w", customer.ID, err)
-				}
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, true); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
 			}
 		}
 
@@ -5869,51 +6793,101 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		// Create team-owned budgets after teams exist.
+		// Standalone, team and customer budgets in one pass in id order, after their owners exist: the
+		// usage dump locks budget rows in id order, so writing them in file order could deadlock with it.
+		type budgetWrite = struct {
+			budget     configstoreTables.TableBudget
+			create     bool
+			holderKind string
+			holderID   *string
+		}
+		budgetWrites := make([]budgetWrite, 0)
+		for _, budget := range pendingStandaloneBudgetsToAdd {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true})
+		}
+		for _, budget := range pendingStandaloneBudgetsToUpdate {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget})
+		}
 		for _, budget := range pendingTeamBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budget.TeamID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
-			}
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true, holderKind: governance.LegacyLimitHolderTeam, holderID: budget.TeamID})
 		}
-
-		// Update team-owned budgets after teams exist.
 		for _, budget := range pendingTeamBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budget.TeamID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
-			}
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, holderKind: governance.LegacyLimitHolderTeam, holderID: budget.TeamID})
 		}
-
-		// Create customer-owned budgets after customers exist (inline budgets + top-level with customer_id).
 		for _, budget := range pendingCustomerBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budget.CustomerID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true, holderKind: governance.LegacyLimitHolderCustomer, holderID: budget.CustomerID})
+		}
+		for _, budget := range pendingCustomerBudgetsToUpdate {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, holderKind: governance.LegacyLimitHolderCustomer, holderID: budget.CustomerID})
+		}
+		slices.SortStableFunc(budgetWrites, func(a, b budgetWrite) int { return strings.Compare(a.budget.ID, b.budget.ID) })
+		// The customer links below must not unlink what this pass just wrote for the customer, nor a
+		// governance.budgets entry naming the customer, which is not rewritten when its hash is unchanged.
+		writtenCustomerBudgets := map[string][]string{}
+		if governanceInConfigJSON != nil {
+			for _, budget := range governanceInConfigJSON.Budgets {
+				if budget.CustomerID != nil && *budget.CustomerID != "" {
+					writtenCustomerBudgets[*budget.CustomerID] = append(writtenCustomerBudgets[*budget.CustomerID], budget.ID)
+				}
 			}
 		}
-
-		// Update customer-owned budgets declared in top-level governance.budgets.
-		for _, budget := range pendingCustomerBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budget.CustomerID, budget.ID) {
+		for _, write := range budgetWrites {
+			budget := write.budget
+			if write.holderKind != "" && governed.skipBudget(ctx, write.holderKind, write.holderID, budget.ID) {
+				continue
+			}
+			if budget.CustomerID != nil {
+				writtenCustomerBudgets[*budget.CustomerID] = append(writtenCustomerBudgets[*budget.CustomerID], budget.ID)
+			}
+			if write.create {
+				if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
+					return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+				}
 				continue
 			}
 			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
 				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
+			}
+		}
+
+		// Link budget_id references: validate ownership and set customer_id.
+		// For adds: verify the budget is unowned before taking it.
+		// For updates: also clear any stale link from the old budget_id.
+		for _, customer := range customersToAdd {
+			if governed.customers[customer.ID] || customer.BudgetID == nil {
+				continue
+			}
+			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, false, nil); err != nil {
+				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
+			}
+		}
+		for _, customer := range customersToUpdate {
+			// A governed customer keeps the links it has. Falling through would take the branch below on
+			// the file's silence and unlink the budgets the profile's arrival left in place.
+			if governed.customers[customer.ID] {
+				continue
+			}
+			if customer.BudgetID == nil {
+				// budget_id removed — unlink any budget previously owned via this path.
+				unlink := tx.Model(&configstoreTables.TableBudget{}).Where("customer_id = ?", customer.ID)
+				if keep := writtenCustomerBudgets[customer.ID]; len(keep) > 0 {
+					unlink = unlink.Where("id NOT IN ?", keep)
+				}
+				if err := unlink.UpdateColumn("customer_id", nil).Error; err != nil {
+					return fmt.Errorf("failed to unlink stale budgets from customer %s: %w", customer.ID, err)
+				}
+				continue
+			}
+			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, true, writtenCustomerBudgets[customer.ID]); err != nil {
+				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
 			}
 		}
 
 		// The relays the file could grant, loaded once on first use: declared grants are checked
-		// against them, so a typo in one key's relay_grants is skipped with a warning rather than
+		// against them, so a typo in one key's relay_configs is skipped with a warning rather than
 		// failing the sync.
-		var storedRelayNames map[string]bool
-		relayNamesForGrants := func() (map[string]bool, error) {
+		var storedRelayNames map[string][]string
+		relayNamesForGrants := func() (map[string][]string, error) {
 			if storedRelayNames != nil {
 				return storedRelayNames, nil
 			}
@@ -5921,9 +6895,13 @@ func updateGovernanceConfigInStore(
 			if err != nil {
 				return nil, err
 			}
-			storedRelayNames = make(map[string]bool, len(relays))
+			storedRelayNames = make(map[string][]string, len(relays))
 			for _, r := range relays {
-				storedRelayNames[r.Name] = true
+				routeIDs := make([]string, 0, len(r.Routes))
+				for _, route := range r.Routes {
+					routeIDs = append(routeIDs, route.ID)
+				}
+				storedRelayNames[r.Name] = routeIDs
 			}
 			return storedRelayNames, nil
 		}
@@ -5949,27 +6927,27 @@ func updateGovernanceConfigInStore(
 			rateLimitID := virtualKey.RateLimitID
 			// Grants are written after the key, through the same checks an update uses: left here the
 			// save would cascade them, and one name with no stored relay or agent fails the whole sync.
-			relayGrants := virtualKey.RelayGrants
+			relayGrants := virtualKey.RelayConfigs
 			agentGrants := virtualKey.AgentGrants
 			virtualKey.ProviderConfigs = nil
 			virtualKey.MCPConfigs = nil
 			virtualKey.Budgets = nil
 			virtualKey.RateLimitID = nil
-			virtualKey.RelayGrants = nil
+			virtualKey.RelayConfigs = nil
 			virtualKey.AgentGrants = nil
 			// Here we wll filter provider / keys that are not available
 			if err := config.ConfigStore.CreateVirtualKey(ctx, virtualKey, tx); err != nil {
 				return fmt.Errorf("failed to create virtual key %s: %w", virtualKey.ID, err)
 			}
-			virtualKey.RelayGrants = relayGrants
+			virtualKey.RelayConfigs = relayGrants
 			virtualKey.AgentGrants = agentGrants
 			if len(relayGrants) > 0 && !governed.skipKeyLimits(virtualKey.ID) {
 				stored, err := relayNamesForGrants()
 				if err != nil {
 					return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 				}
-				if names := grantableRelayNames(relayGrantNames(relayGrants), stored, virtualKey.ID, virtualKey.Name); len(names) > 0 {
-					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if grants := grantableRelayGrants(relayGrants, stored, virtualKey.ID, virtualKey.Name); len(grants) > 0 {
+					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 						return fmt.Errorf("failed to create relay grants for virtual key %s: %w", virtualKey.ID, err)
 					}
 				}
@@ -6046,15 +7024,15 @@ func updateGovernanceConfigInStore(
 			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
 			// stored ones, and a key that lists none is left with none.
 			if !governed.skipKeyLimits(virtualKey.ID) {
-				names := []string{}
-				if len(virtualKey.RelayGrants) > 0 {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
 					stored, err := relayNamesForGrants()
 					if err != nil {
 						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 					}
-					names = grantableRelayNames(relayGrantNames(virtualKey.RelayGrants), stored, virtualKey.ID, virtualKey.Name)
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
 				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
 				}
 			}
@@ -6261,18 +7239,389 @@ func updateGovernanceConfigInStore(
 		}
 
 		return nil
-	})
+	}()
+	// Memory, the complexity config included, is read back from the store once the sync commits.
+	return err
+}
+
+// governanceLimitLocks records the budgets and rate limits one sync transaction has locked, so a later
+// pass in the same transaction does not lock them again. One per transaction: a retry starts empty.
+type governanceLimitLocks struct {
+	budgets, rateLimits map[string]bool
+}
+
+func newGovernanceLimitLocks() *governanceLimitLocks {
+	return &governanceLimitLocks{budgets: map[string]bool{}, rateLimits: map[string]bool{}}
+}
+
+// markLocked returns the ids not yet in locked and adds them to it.
+func markLocked(locked map[string]bool, ids []string) []string {
+	var pending []string
+	for _, id := range ids {
+		if !locked[id] {
+			locked[id] = true
+			pending = append(pending, id)
+		}
+	}
+	return pending
+}
+
+// lockDeclaredCalendarAligned locks the owner rows config.json declares calendar-aligned, in id order,
+// before the alignment read, so an API write cannot turn one off between that read and the sync's write.
+func lockDeclaredCalendarAligned(ctx context.Context, tx *gorm.DB, gov *configstore.GovernanceConfig) error {
+	if gov == nil {
+		return nil
+	}
+	var teams, customers, keys, modelConfigs []string
+	for i := range gov.Teams {
+		if gov.Teams[i].CalendarAligned && gov.Teams[i].ID != "" {
+			teams = append(teams, gov.Teams[i].ID)
+		}
+	}
+	for i := range gov.Customers {
+		if gov.Customers[i].CalendarAligned && gov.Customers[i].ID != "" {
+			customers = append(customers, gov.Customers[i].ID)
+		}
+	}
+	for i := range gov.VirtualKeys {
+		if gov.VirtualKeys[i].CalendarAligned && gov.VirtualKeys[i].ID != "" {
+			keys = append(keys, gov.VirtualKeys[i].ID)
+		}
+	}
+	for i := range gov.ModelConfigs {
+		if gov.ModelConfigs[i].CalendarAligned && gov.ModelConfigs[i].ID != "" {
+			modelConfigs = append(modelConfigs, gov.ModelConfigs[i].ID)
+		}
+	}
+	for _, owner := range []struct {
+		table string
+		ids   []string
+	}{
+		{configstoreTables.TableTeam{}.TableName(), teams},
+		{configstoreTables.TableCustomer{}.TableName(), customers},
+		{configstoreTables.TableVirtualKey{}.TableName(), keys},
+		{configstoreTables.TableModelConfig{}.TableName(), modelConfigs},
+	} {
+		if _, err := configstore.LockRowsInIDOrder(ctx, tx, owner.table, owner.ids, configstore.LockForUpdate, nil); err != nil {
+			return fmt.Errorf("failed to lock calendar-aligned %s: %w", owner.table, err)
+		}
+	}
+	return nil
+}
+
+// limitAlignment is whether each examined budget and rate limit follows an aligned owner.
+type limitAlignment struct {
+	budgetIDs, rateLimitIDs []string
+	budgets, rateLimits     map[string]bool
+}
+
+// readLimitAlignmentBefore locks the owners the file declares aligned, then reads the alignment of the
+// given budgets and rate limits, the set later compared after the writes. Nil without a transaction.
+func readLimitAlignmentBefore(ctx context.Context, tx *gorm.DB, gov *configstore.GovernanceConfig, budgetIDs, rateLimitIDs []string) (*limitAlignment, error) {
+	if tx == nil || (len(budgetIDs) == 0 && len(rateLimitIDs) == 0) {
+		return nil, nil
+	}
+	if err := lockDeclaredCalendarAligned(ctx, tx, gov); err != nil {
+		return nil, err
+	}
+	budgets, rateLimits, err := configstore.GetLimitCalendarAlignment(ctx, tx, budgetIDs, rateLimitIDs)
+	if err != nil {
+		return nil, err
+	}
+	return &limitAlignment{budgetIDs: budgetIDs, rateLimitIDs: rateLimitIDs, budgets: budgets, rateLimits: rateLimits}, nil
+}
+
+// addRateLimits reads, before the writes, the alignment of the given rate limits the set does not hold yet
+// and adds them to it. A nil set (nothing to compare) is left nil.
+func (a *limitAlignment) addRateLimits(ctx context.Context, tx *gorm.DB, ids []string) error {
+	if a == nil || tx == nil {
+		return nil
+	}
+	var missing []string
+	for _, id := range ids {
+		if _, held := a.rateLimits[id]; !held && !slices.Contains(missing, id) && !slices.Contains(a.rateLimitIDs, id) {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	_, rateLimits, err := configstore.GetLimitCalendarAlignment(ctx, tx, nil, missing)
 	if err != nil {
 		return err
 	}
-
-	// Published only after the commit: a rollback would otherwise leave the
-	// in-memory config advertising a complexity config the store never kept.
-	if complexityAnalyzerConfigToUpdate != nil {
-		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
+	a.rateLimitIDs = append(slices.Clone(a.rateLimitIDs), missing...)
+	if a.rateLimits == nil {
+		a.rateLimits = map[string]bool{}
 	}
-
+	maps.Copy(a.rateLimits, rateLimits)
 	return nil
+}
+
+// switchedOnIDs lists, sorted, the ids that existed before and went from rolling to aligned.
+func switchedOnIDs(before, after map[string]bool) []string {
+	var ids []string
+	for id, aligned := range after {
+		if was, existed := before[id]; aligned && existed && !was {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// adoptCalendarAlignmentSwitchedOn re-anchors the open windows that became calendar-aligned in this sync,
+// as the API does when alignment is switched on; otherwise the next reset sweep would read them as overdue
+// and clear their spend. That covers budgets and rate limits whose owner's flag went from off to on and
+// those the writes moved onto an aligned owner. Rows created in this sync start fresh and are left alone.
+func adoptCalendarAlignmentSwitchedOn(ctx context.Context, tx *gorm.DB, before *limitAlignment, now time.Time) error {
+	budgets, rateLimits, err := configstore.GetLimitCalendarAlignment(ctx, tx, before.budgetIDs, before.rateLimitIDs)
+	if err != nil {
+		return err
+	}
+	if _, err := configstore.AdoptBudgetCalendarAlignment(ctx, tx, switchedOnIDs(before.budgets, budgets), now); err != nil {
+		return fmt.Errorf("failed to re-anchor budgets on their calendar boundaries: %w", err)
+	}
+	if _, err := configstore.AdoptRateLimitCalendarAlignment(ctx, tx, switchedOnIDs(before.rateLimits, rateLimits), now); err != nil {
+		return fmt.Errorf("failed to re-anchor rate limits on their calendar boundaries: %w", err)
+	}
+	return nil
+}
+
+// lockGovernanceLimits locks the given budgets and rate limits in id order, before the sync writes any of
+// them, skipping those locks says tx already holds. Later passes reach these rows in another order (tier
+// budgets, cascades of a delete), and the usage dump locks them in id order. FOR UPDATE, since the sync
+// may delete them.
+func lockGovernanceLimits(ctx context.Context, tx *gorm.DB, locks *governanceLimitLocks, budgetIDs, rateLimitIDs []string) error {
+	if locks != nil {
+		budgetIDs = markLocked(locks.budgets, budgetIDs)
+		rateLimitIDs = markLocked(locks.rateLimits, rateLimitIDs)
+	}
+	if _, err := configstore.LockRowsInIDOrder(ctx, tx, configstoreTables.TableBudget{}.TableName(), budgetIDs, configstore.LockForUpdate, nil); err != nil {
+		return fmt.Errorf("failed to lock budgets: %w", err)
+	}
+	if _, err := configstore.LockRowsInIDOrder(ctx, tx, configstoreTables.TableRateLimit{}.TableName(), rateLimitIDs, configstore.LockForUpdate, nil); err != nil {
+		return fmt.Errorf("failed to lock rate limits: %w", err)
+	}
+	return nil
+}
+
+// lockGovernedOwnerCandidates locks the given owner rows in id order, FOR NO KEY UPDATE (what their UPDATE
+// takes), so the rate-limit link read next holds until the sync commits. A no-op off Postgres.
+func lockGovernedOwnerCandidates(ctx context.Context, tx *gorm.DB, table string, ids []string) error {
+	if _, err := configstore.LockRowsInIDOrder(ctx, tx, table, ids, configstore.LockForNoKeyUpdate, nil); err != nil {
+		return fmt.Errorf("failed to lock %s: %w", table, err)
+	}
+	return nil
+}
+
+// governanceSyncLockSet lists the budgets and rate limits the sync locks before writing. Under source of truth
+// every file row is rewritten and the rest pruned, so it is everything stored and declared. Otherwise it is
+// what this sync writes: the changed rows, the limits their owners held before the diff (before), and the
+// rate limits access-profile-governed owners keep (preserved). Running nodes' usage dumps then do not wait
+// on rows the deploy never touches.
+func governanceSyncLockSet(sourceOfTruth bool, stored, file, changed, before *configstore.GovernanceConfig, preserved []string) (budgetIDs, rateLimitIDs []string) {
+	ids := newLimitIDSet()
+	if sourceOfTruth {
+		ids.addGovernance(stored)
+		ids.addGovernance(file)
+		return ids.sorted()
+	}
+	ids.addGovernance(changed)
+	addStoredLimitsOfOwners(ids, stored, changed, before)
+	for i := range preserved {
+		ids.addRateLimitLink(&preserved[i])
+	}
+	return ids.sorted()
+}
+
+// addStoredLimitsOfOwners adds the stored limits of the owners changed names, which the sync may relink or
+// delete while it writes the owner: their own links, their budgets, and for a key its provider configs' and
+// tiers'. A key a changed budget names counts as changed, since the budget write rewrites its tier. before
+// holds a changed owner's stored row, as the diff has replaced its entry in stored with the file's.
+func addStoredLimitsOfOwners(ids limitIDSet, stored, changed, before *configstore.GovernanceConfig) {
+	if stored == nil || changed == nil {
+		return
+	}
+	ids.addGovernance(before)
+	storedKeys := map[string]*configstoreTables.TableVirtualKey{}
+	keyOfProviderConfig := map[uint]string{}
+	// before last, so a changed key resolves to its stored row.
+	for _, gov := range []*configstore.GovernanceConfig{stored, before} {
+		if gov == nil {
+			continue
+		}
+		for i := range gov.VirtualKeys {
+			vk := &gov.VirtualKeys[i]
+			storedKeys[vk.ID] = vk
+			for _, pc := range vk.ProviderConfigs {
+				if pc.ID != 0 {
+					keyOfProviderConfig[pc.ID] = vk.ID
+				}
+			}
+		}
+	}
+	teams, customers, keys, modelConfigs := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, t := range changed.Teams {
+		teams[t.ID] = true
+	}
+	for _, c := range changed.Customers {
+		customers[c.ID] = true
+	}
+	for _, vk := range changed.VirtualKeys {
+		keys[vk.ID] = true
+	}
+	for _, mc := range changed.ModelConfigs {
+		modelConfigs[mc.ID] = true
+	}
+	for _, b := range changed.Budgets {
+		if b.VirtualKeyID != nil {
+			keys[*b.VirtualKeyID] = true
+		}
+		if b.ProviderConfigID != nil {
+			if vkID, ok := keyOfProviderConfig[*b.ProviderConfigID]; ok {
+				keys[vkID] = true
+			}
+		}
+	}
+	providerConfigs := map[uint]bool{}
+	for id := range keys {
+		vk := storedKeys[id]
+		if vk == nil {
+			continue
+		}
+		ids.addRateLimitLink(vk.RateLimitID)
+		for _, pc := range vk.ProviderConfigs {
+			ids.addRateLimitLink(pc.RateLimitID)
+			if pc.ID != 0 {
+				providerConfigs[pc.ID] = true
+			}
+		}
+	}
+	for _, gov := range []*configstore.GovernanceConfig{stored, before} {
+		if gov == nil {
+			continue
+		}
+		for _, mc := range gov.ModelConfigs {
+			if mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ScopeID != nil && keys[*mc.ScopeID] {
+				modelConfigs[mc.ID] = true
+				ids.addBudgetLink(mc.BudgetID)
+				ids.addRateLimitLink(mc.RateLimitID)
+			}
+		}
+	}
+	for _, b := range stored.Budgets {
+		owned := (b.TeamID != nil && teams[*b.TeamID]) || (b.CustomerID != nil && customers[*b.CustomerID]) ||
+			(b.VirtualKeyID != nil && keys[*b.VirtualKeyID]) || (b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID]) ||
+			(b.ProviderConfigID != nil && providerConfigs[*b.ProviderConfigID])
+		if owned {
+			ids.addBudgetRow(b.ID)
+		}
+	}
+}
+
+// limitIDSet collects budget and rate limit ids. A link is added both as written and trimmed: the link
+// validators trim it, but some writers (linkCustomerBudgetID) use the raw id, so either row may be
+// touched. A row's own id is kept as is, since it is stored as written.
+type limitIDSet struct {
+	budgets, rateLimits map[string]bool
+}
+
+func newLimitIDSet() limitIDSet {
+	return limitIDSet{budgets: map[string]bool{}, rateLimits: map[string]bool{}}
+}
+
+func (s limitIDSet) addBudgetRow(id string) {
+	if id != "" {
+		s.budgets[id] = true
+	}
+}
+
+func (s limitIDSet) addRateLimitRow(id string) {
+	if id != "" {
+		s.rateLimits[id] = true
+	}
+}
+
+func (s limitIDSet) addBudgetLink(id *string) {
+	if id != nil {
+		s.addBudgetRow(*id)
+		s.addBudgetRow(strings.TrimSpace(*id))
+	}
+}
+
+func (s limitIDSet) addRateLimitLink(id *string) {
+	if id != nil {
+		s.addRateLimitRow(*id)
+		s.addRateLimitRow(strings.TrimSpace(*id))
+	}
+}
+
+func (s limitIDSet) addBudgetRows(rows []configstoreTables.TableBudget) {
+	for i := range rows {
+		s.addBudgetRow(rows[i].ID)
+	}
+}
+
+// addOwnRateLimit adds an owner's rate limit, linked by id or declared inline.
+func (s limitIDSet) addOwnRateLimit(id *string, row *configstoreTables.TableRateLimit) {
+	s.addRateLimitLink(id)
+	if row != nil {
+		s.addRateLimitRow(row.ID)
+	}
+}
+
+// addGovernance adds the budget and rate limit ids gov declares or links, inline or by id.
+func (s limitIDSet) addGovernance(gov *configstore.GovernanceConfig) {
+	if gov == nil {
+		return
+	}
+	s.addBudgetRows(gov.Budgets)
+	for i := range gov.RateLimits {
+		s.addRateLimitRow(gov.RateLimits[i].ID)
+	}
+	for i := range gov.Teams {
+		s.addBudgetRows(gov.Teams[i].Budgets)
+		s.addOwnRateLimit(gov.Teams[i].RateLimitID, gov.Teams[i].RateLimit)
+	}
+	for i := range gov.Customers {
+		s.addBudgetRows(gov.Customers[i].Budgets)
+		s.addBudgetLink(gov.Customers[i].BudgetID)
+		s.addOwnRateLimit(gov.Customers[i].RateLimitID, gov.Customers[i].RateLimit)
+	}
+	for i := range gov.VirtualKeys {
+		vk := &gov.VirtualKeys[i]
+		s.addBudgetRows(vk.Budgets)
+		s.addOwnRateLimit(vk.RateLimitID, vk.RateLimit)
+		for j := range vk.ProviderConfigs {
+			s.addBudgetRows(vk.ProviderConfigs[j].Budgets)
+			s.addOwnRateLimit(vk.ProviderConfigs[j].RateLimitID, vk.ProviderConfigs[j].RateLimit)
+		}
+	}
+	for i := range gov.ModelConfigs {
+		s.addBudgetLink(gov.ModelConfigs[i].BudgetID)
+		for j := range gov.ModelConfigs[i].BudgetIDs {
+			s.addBudgetLink(&gov.ModelConfigs[i].BudgetIDs[j])
+		}
+		s.addRateLimitLink(gov.ModelConfigs[i].RateLimitID)
+	}
+	for i := range gov.Providers {
+		s.addBudgetLink(gov.Providers[i].BudgetID)
+		s.addRateLimitLink(gov.Providers[i].RateLimitID)
+	}
+}
+
+func (s limitIDSet) sorted() (budgets, rateLimits []string) {
+	return slices.Sorted(maps.Keys(s.budgets)), slices.Sorted(maps.Keys(s.rateLimits))
+}
+
+// governanceLimitIDs lists the budget and rate limit ids the configs declare or link, inline or by id.
+func governanceLimitIDs(govs ...*configstore.GovernanceConfig) (budgets, rateLimits []string) {
+	ids := newLimitIDSet()
+	for _, gov := range govs {
+		ids.addGovernance(gov)
+	}
+	return ids.sorted()
 }
 
 func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstoreTables.TableModelConfig) error {
@@ -6293,8 +7642,12 @@ func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstore
 
 // linkCustomerBudgetID sets customer_id on the referenced budget row, verifying that the budget
 // is either unowned or already owned by this customer. When clearStale is true it also
-// unlinks any other budget previously owned by the customer (handles budget_id changes).
-func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale bool) error {
+// unlinks any other budget previously owned by the customer (handles budget_id changes),
+// except keep: the budgets the sync just wrote for the customer.
+func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale bool, keep []string) error {
+	if tx == nil {
+		return nil
+	}
 	var existing configstoreTables.TableBudget
 	if err := tx.Select("id", "customer_id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id").
 		First(&existing, "id = ?", budgetID).Error; err != nil {
@@ -6310,7 +7663,7 @@ func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale b
 	}
 	if clearStale {
 		if err := tx.Model(&configstoreTables.TableBudget{}).
-			Where("customer_id = ? AND id != ?", customerID, budgetID).
+			Where("customer_id = ? AND id NOT IN ?", customerID, append([]string{budgetID}, keep...)).
 			UpdateColumn("customer_id", nil).Error; err != nil {
 			return fmt.Errorf("failed to unlink stale budget from customer %s: %w", customerID, err)
 		}
@@ -6483,11 +7836,10 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 	return nil
 }
 
-// isBcryptHash checks if a string looks like a bcrypt hash
-func isBcryptHash(s string) bool {
-	return strings.HasPrefix(s, "$2a$") ||
-		strings.HasPrefix(s, "$2b$") ||
-		strings.HasPrefix(s, "$2y$")
+// isPasswordHash checks if a string is already a password hash (PBKDF2 or bcrypt)
+// rather than a plaintext password.
+func isPasswordHash(s string) bool {
+	return encrypt.IsPasswordHash(s)
 }
 
 // preserveSecretVar returns a new SecretVar with the given value but preserving
@@ -6564,7 +7916,7 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 		var passwordMatch bool
 		if filePassword == "" {
 			passwordMatch = dbAuthConfig.AdminPassword.GetValue() == ""
-		} else if isBcryptHash(filePassword) {
+		} else if isPasswordHash(filePassword) {
 			passwordMatch = dbAuthConfig.AdminPassword.GetValue() == filePassword
 		} else {
 			passwordMatch, _ = encrypt.CompareHash(dbAuthConfig.AdminPassword.GetValue(), filePassword)
@@ -6585,9 +7937,9 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 			}
 		}
 	}
-	// Hash password if it's plaintext (not already a bcrypt hash)
+	// Hash password if it is plaintext (not already a PBKDF2 or bcrypt hash)
 	hashedPassword := filePassword
-	if hashedPassword != "" && !isBcryptHash(hashedPassword) {
+	if hashedPassword != "" && !isPasswordHash(hashedPassword) {
 		var err error
 		hashedPassword, err = encrypt.Hash(hashedPassword)
 		if err != nil {
@@ -6962,6 +8314,7 @@ func ResolveFrameworkPricingConfig(
 	fileMCPLibraryURL := (*string)(nil)
 	fileMCPLibrarySyncSeconds := (*int64)(nil)
 	fileLiveModelsSyncSeconds := (*int64)(nil)
+	fileOpenAPIURL := (*string)(nil)
 	skipURLBackfill := false // prevent DB backfill of unresolved env references
 	skipModelParamsURLBackfill := false
 	skipMCPLibraryURLBackfill := false
@@ -7053,6 +8406,30 @@ func ResolveFrameworkPricingConfig(
 				fileMCPLibrarySyncSeconds = &val
 			}
 		}
+		// openapi_url has no default to backfill: unset reads the build's spec. An env
+		// reference that does not resolve, or a value outside the app directory, is
+		// ignored with a warning. An explicit "" is kept: it chooses the build's spec,
+		// so it enters the hash and, once the file changes, clears a stored override.
+		if fileConfig.Pricing.OpenAPIURL != nil {
+			raw := strings.TrimSpace(*fileConfig.Pricing.OpenAPIURL)
+			unresolved := false
+			if strings.HasPrefix(raw, "env.") {
+				resolvedURL, err := envutils.ProcessEnvValue(raw)
+				if err != nil {
+					logger.Warn("openapi_url: env variable not found (%v); using the build's default spec", err)
+					unresolved = true
+				} else {
+					raw = strings.TrimSpace(resolvedURL)
+				}
+			}
+			if !unresolved {
+				if err := configstore.ValidateOpenAPIURL(raw); err != nil {
+					logger.Warn("openapi_url %v; using the build's default spec", err)
+				} else {
+					fileOpenAPIURL = &raw
+				}
+			}
+		}
 		if fileConfig.Pricing.LiveModelsSyncInterval != nil {
 			val := *fileConfig.Pricing.LiveModelsSyncInterval
 			switch {
@@ -7084,6 +8461,7 @@ func ResolveFrameworkPricingConfig(
 	resolvedMCPLibraryURL := &defaultMCPLibraryURL
 	resolvedMCPLibrarySyncInterval := &defaultMCPLibrarySyncSeconds
 	resolvedLiveModelsSyncInterval := &defaultLiveModelsSyncSeconds
+	resolvedOpenAPIURL := nonEmptyOpenAPIURL(fileOpenAPIURL)
 
 	if filePricingURL != nil {
 		resolvedPricingURL = filePricingURL
@@ -7122,7 +8500,7 @@ func ResolveFrameworkPricingConfig(
 	fileHasHashableMCPConfig := (fileMCPLibraryURL != nil && !skipMCPLibraryURLBackfill) || fileMCPLibrarySyncSeconds != nil
 	// Folded into the same predicate so a config.json edit that touches only
 	// live_models_sync_interval still registers as a file change.
-	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil
+	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
 	if fileConfig != nil && fileConfig.Pricing != nil && !skipURLBackfill && (filePricingURL != nil || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig) {
 		var h string
 		var err error
@@ -7135,6 +8513,7 @@ func ResolveFrameworkPricingConfig(
 				MCPLibraryURL:          mcpHashURL,
 				MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
 				LiveModelsSyncInterval: fileLiveModelsSyncSeconds,
+				OpenAPIURL:             fileOpenAPIURL,
 			})
 		} else {
 			h, err = configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, fileSyncSeconds)
@@ -7283,6 +8662,20 @@ func ResolveFrameworkPricingConfig(
 		} else {
 			needsDBUpdate = true
 		}
+
+		// openapi_url: the stored value (empty included, the build's default) wins
+		// while the file is unchanged; a changed file that sets it wins and is saved.
+		resolvedOpenAPIURL = nil
+		if dbConfig.OpenAPIURL != nil {
+			if trimmed := strings.TrimSpace(*dbConfig.OpenAPIURL); trimmed != "" {
+				resolvedOpenAPIURL = &trimmed
+			}
+		}
+		if fileChanged && fileOpenAPIURL != nil {
+			logger.Info("openapi_url from config.json overrides DB (file hash changed) — updating DB")
+			resolvedOpenAPIURL = nonEmptyOpenAPIURL(fileOpenAPIURL)
+			needsDBUpdate = true
+		}
 	}
 
 	// --- Phase 4: nil guard ---
@@ -7326,6 +8719,7 @@ func ResolveFrameworkPricingConfig(
 		MCPLibraryURL:          resolvedMCPLibraryURL,
 		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
 		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
 		ConfigHash:             persistedHash,
 	}, &modelcatalog.Config{
 		PricingURL:             resolvedPricingURL,
@@ -7334,7 +8728,17 @@ func ResolveFrameworkPricingConfig(
 		MCPLibraryURL:          resolvedMCPLibraryURL,
 		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
 		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
 	}, needsDBUpdate
+}
+
+// nonEmptyOpenAPIURL is the stored form of an openapi_url: nil for the build's
+// default, which an explicit "" in config.json also chooses.
+func nonEmptyOpenAPIURL(value *string) *string {
+	if value == nil || *value == "" {
+		return nil
+	}
+	return value
 }
 
 // initFrameworkConfig initializes framework config and pricing manager from file
@@ -8001,7 +9405,7 @@ func reconcileVirtualKeyAssociations(
 	budgetIDsInConfigJSON map[string]bool,
 ) error {
 	// Reconcile ProviderConfigs
-	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID)
+	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID, tx)
 	if err != nil {
 		return fmt.Errorf("failed to get existing provider configs: %w", err)
 	}
@@ -8147,7 +9551,7 @@ func reconcileVirtualKeyAssociations(
 	}
 
 	// Reconcile MCPConfigs
-	existingMCPConfigs, err := store.GetVirtualKeyMCPConfigs(ctx, vkID)
+	existingMCPConfigs, err := store.GetVirtualKeyMCPConfigs(ctx, vkID, tx)
 	if err != nil {
 		return fmt.Errorf("failed to get existing MCP configs: %w", err)
 	}
@@ -8319,12 +9723,65 @@ func (c *Config) ShouldAllowPerRequestRawOverride() bool {
 	return c.ClientConfig.AllowPerRequestRawOverride
 }
 
+// MCPOpenAPIMaxSpecBytes reports client.mcp_openapi_max_spec_mb in bytes, or 0 when it is unset
+// (openapimcp then applies its built-in limit). It reads under Mu, like the other live readers.
+func (c *Config) MCPOpenAPIMaxSpecBytes() int {
+	if c == nil {
+		return 0
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	return mcpOpenAPIMaxSpecBytes(c.ClientConfig)
+}
+
+func mcpOpenAPIMaxSpecBytes(cc *configstore.ClientConfig) int {
+	if cc == nil || cc.MCPOpenAPIMaxSpecMB <= 0 {
+		return 0
+	}
+	return cc.MCPOpenAPIMaxSpecMB << 20
+}
+
 // ShouldEnforceVKObjectOwnership reports client.enforce_vk_object_ownership. It reads under Mu, the
 // lock config saves and reloads hold while they copy the client config in; unset means on.
 func (c *Config) ShouldEnforceVKObjectOwnership() bool {
 	c.Mu.RLock()
 	defer c.Mu.RUnlock()
 	return c.ClientConfig == nil || c.ClientConfig.EnforceVKObjectOwnership
+}
+
+// ShouldIntersectEntityAccessProfiles reports client.entity_access_profile_mode == "intersect".
+// It reads under Mu, the lock config saves and reloads hold while they copy the client config in;
+// unset, or any other value, means union.
+func (c *Config) ShouldIntersectEntityAccessProfiles() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	return c.ClientConfig != nil && c.ClientConfig.EntityAccessProfileMode == configstoreTables.EntityAccessProfileModeIntersect
+}
+
+func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool) {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	local = c.Providers[provider].SafeguardsClassifier
+	if c.ClientConfig != nil {
+		global = c.ClientConfig.SafeguardsClassifier
+		emulate = c.ClientConfig.Compat.ConvertDecisionToResponses
+	}
+	return
+}
+
+// HasSafeguardModels reports whether any provider or the client config names a classifier pair.
+func (c *Config) HasSafeguardModels() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig != nil && c.ClientConfig.SafeguardsClassifier != nil {
+		return true
+	}
+	for _, p := range c.Providers {
+		if p.SafeguardsClassifier != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ShouldSendExtraFieldsInHeaders reports client.extra_fields_placement == "headers". It reads under
@@ -8381,6 +9838,188 @@ func (c *Config) GetMCPExternalClientURL() string {
 	return value
 }
 
+// GetMCPOAuthReturnURLAllowlist returns the origins an MCP OAuth callback may return the browser to.
+func (c *Config) GetMCPOAuthReturnURLAllowlist() []string {
+	if c == nil {
+		return nil
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return nil
+	}
+	return slices.Clone(c.ClientConfig.MCPOAuthReturnURLAllowlist)
+}
+
+// GetMCPClientMetadataURL returns where the admin hosts Bifrost's Client ID Metadata Document, or empty
+// string when it is served under the MCP external client URL. Resolves env var references automatically.
+func (c *Config) GetMCPClientMetadataURL() string {
+	if c == nil {
+		return ""
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return ""
+	}
+	value := c.ClientConfig.MCPClientMetadataURL.GetValue()
+	if ValidateClientMetadataURL(value) != nil {
+		return ""
+	}
+	return normalizeClientMetadataURL(value)
+}
+
+// maxMCPOAuthClientNameLen bounds mcp_oauth_client_name to its column.
+const maxMCPOAuthClientNameLen = 255
+
+// GetMCPOAuthClientIdentity returns the client_name, client_uri and logo_uri overrides Bifrost presents
+// to upstream MCP authorization servers. Unset or invalid fields are empty.
+func (c *Config) GetMCPOAuthClientIdentity() oauth2.ClientIdentity {
+	if c == nil {
+		return oauth2.ClientIdentity{}
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return oauth2.ClientIdentity{}
+	}
+	var identity oauth2.ClientIdentity
+	if name := strings.TrimSpace(c.ClientConfig.MCPOAuthClientName); ValidateMCPOAuthClientName(name) == nil {
+		identity.Name = name
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthClientURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.URI = uri
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthLogoURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.LogoURI = uri
+	}
+	return identity
+}
+
+// ValidateMCPOAuthClientName checks the client_name Bifrost presents: at most 255 bytes and no control
+// characters. "" is valid and means the default.
+func ValidateMCPOAuthClientName(value string) error {
+	if len(value) > maxMCPOAuthClientNameLen {
+		return fmt.Errorf("must be at most %d bytes", maxMCPOAuthClientNameLen)
+	}
+	if !utf8.ValidString(value) || strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("must not contain control characters")
+	}
+	return nil
+}
+
+// ValidateMCPOAuthClientLink checks a client_uri or logo_uri Bifrost presents: an absolute https URL of at
+// most 512 bytes with no userinfo or fragment. "" is valid and means unset.
+func ValidateMCPOAuthClientLink(value string) error {
+	if value == "" {
+		return nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || len(value) > 512 || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return fmt.Errorf("must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment")
+	}
+	return nil
+}
+
+// ValidateClientMetadataURL checks a hosted Client ID Metadata Document URL: https, a path other than "/",
+// no userinfo, query, fragment, or dot segments, and a host authorization servers may fetch (not loopback
+// or a private or special-use IP). "" is valid and means none is hosted.
+func ValidateClientMetadataURL(value string) error {
+	if value == "" {
+		return nil
+	}
+	if !oauth2.IsClientMetadataURL(value) || strings.Contains(value, "?") {
+		return fmt.Errorf("must be an HTTPS URL with a path, and no userinfo, query, fragment, or dot segments")
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return fmt.Errorf("must be an HTTPS URL with a path, and no userinfo, query, fragment, or dot segments")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if network.IsLocalhost(host) || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("must be on a host authorization servers can reach, not a loopback address")
+	}
+	if ip := net.ParseIP(host); ip != nil && !network.IsPublicIP(ip) {
+		return fmt.Errorf("must be on a host authorization servers can reach, not a private or special-use address")
+	}
+	return nil
+}
+
+// normalizeClientMetadataURL lowercases the scheme and host and drops the default port (CIMD §3), so the
+// client_id Bifrost presents and serves is the form authorization servers compare against.
+func normalizeClientMetadataURL(value string) string {
+	scheme, rest, ok := strings.Cut(value, "://")
+	if !ok {
+		return value
+	}
+	authority, path := rest, ""
+	if i := strings.Index(rest, "/"); i >= 0 {
+		authority, path = rest[:i], rest[i:]
+	}
+	return strings.ToLower(scheme) + "://" + strings.TrimSuffix(strings.ToLower(authority), ":443") + path
+}
+
+// GetBifrostURL returns the configured public base URL of the gateway, without a
+// trailing slash, or empty string if it is not configured or not a valid public URL.
+// Resolves env var references automatically.
+func (c *Config) GetBifrostURL() string {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil || c.ClientConfig.BifrostURL == nil {
+		return ""
+	}
+	value := strings.TrimRight(strings.TrimSpace(c.ClientConfig.BifrostURL.GetValue()), "/")
+	if configstore.ValidatePublicBaseURL(value) != nil {
+		return ""
+	}
+	return value
+}
+
+// GetBifrostMCPAllowWrites reports whether the Bifrost MCP serves non-GET /api tools
+// (true unless turned off).
+func (c *Config) GetBifrostMCPAllowWrites() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	return c.ClientConfig == nil || c.ClientConfig.BifrostMCPAllowWrites == nil || *c.ClientConfig.BifrostMCPAllowWrites
+}
+
+// GetOpenAPIURL returns the OpenAPI spec the Bifrost MCP builds its tools from: the
+// framework config's openapi_url when one is set, else defaultURL, the build's spec
+// (handlers.DefaultOpenAPIURL unless the build passes another).
+func (c *Config) GetOpenAPIURL(defaultURL string) string {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.FrameworkConfig != nil && c.FrameworkConfig.Pricing != nil && c.FrameworkConfig.Pricing.OpenAPIURL != nil {
+		if value := resolveOpenAPIURL(*c.FrameworkConfig.Pricing.OpenAPIURL); value != "" {
+			return value
+		}
+	}
+	return defaultURL
+}
+
+// resolveOpenAPIURL is a stored openapi_url as the Bifrost MCP reads it: trimmed, and
+// an env reference resolved and checked the way ResolveFrameworkPricingConfig checks
+// config.json's. A reference that is unset, resolves empty, or resolves to a value
+// ValidateOpenAPIURL refuses is "" (the build's default), never the reference itself,
+// which would otherwise be read as a file of that name.
+func resolveOpenAPIURL(raw string) string {
+	value := strings.TrimSpace(raw)
+	if !strings.HasPrefix(value, "env.") {
+		return value
+	}
+	resolved, err := envutils.ProcessEnvValue(value)
+	if err != nil {
+		logger.Warn("openapi_url: env variable not found (%v); using the build's default spec", err)
+		return ""
+	}
+	resolved = strings.TrimSpace(resolved)
+	if err := configstore.ValidateOpenAPIURL(resolved); err != nil {
+		logger.Warn("openapi_url %v; using the build's default spec", err)
+		return ""
+	}
+	return resolved
+}
+
 // GetA2AExternalClientURL returns the configured external base URL used for Agent Gateway
 // push-notification callback URLs and served agent card URLs, or empty string if not
 // configured. Resolves env var references automatically.
@@ -8416,7 +10055,8 @@ func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
 	c.headerMatcher.Store(m)
 }
 
-// GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP clients.
+// GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP clients:
+// every entry a client lists, and "*" once, last, when any client allows every header.
 // This method acquires a muMCP read lock and is safe for concurrent access from hot paths.
 func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	c.muMCP.RLock()
@@ -8427,14 +10067,19 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	}
 
 	allowlist := schemas.WhiteList{}
+	unrestricted := false
 	for _, mcpClient := range c.MCPConfig.ClientConfigs {
 		if mcpClient == nil {
 			continue
 		}
 		if mcpClient.AllowedExtraHeaders.IsUnrestricted() {
-			return schemas.WhiteList{"*"}
+			unrestricted = true
+			continue
 		}
 		allowlist = append(allowlist, mcpClient.AllowedExtraHeaders...)
+	}
+	if unrestricted {
+		allowlist = append(allowlist, "*")
 	}
 	return allowlist
 }
@@ -8481,7 +10126,7 @@ func (c *Config) GetMCPClientNames() map[string]string {
 // registers it.
 type MCPPerUserDiscoveryClient struct {
 	Name     string
-	CodeMode bool // reached through the code-mode tools rather than its own
+	CodeMode bool // reached through the code-mode tools on /mcp or its own /mcp/<slug>
 }
 
 // GetMCPPerUserDiscoveryClients returns every enabled MCP client with
@@ -8501,7 +10146,39 @@ func (c *Config) GetMCPPerUserDiscoveryClients() map[string]MCPPerUserDiscoveryC
 		if result == nil {
 			result = make(map[string]MCPPerUserDiscoveryClient)
 		}
-		result[client.ID] = MCPPerUserDiscoveryClient{Name: client.Name, CodeMode: client.IsCodeModeClient}
+		result[client.ID] = MCPPerUserDiscoveryClient{Name: client.Name, CodeMode: client.UsesCodeModeGlobalOrSlug()}
+	}
+	return result
+}
+
+// MCPClientCodeModes is the code mode of an MCP client whose server_type_on_slug overrides is_code_mode_client.
+type MCPClientCodeModes struct {
+	Global bool // on /mcp, Virtual MCPs and LLM requests
+	OnSlug bool // on its own /mcp/<slug>
+}
+
+// GetMCPServerTypesOnSlug returns every enabled MCP client with a server_type_on_slug override, keyed by
+// client name; nil when none has one. Read-only snapshot.
+func (c *Config) GetMCPServerTypesOnSlug() map[string]MCPClientCodeModes {
+	c.muMCP.RLock()
+	defer c.muMCP.RUnlock()
+
+	if c.MCPConfig == nil {
+		return nil
+	}
+	var result map[string]MCPClientCodeModes
+	for _, client := range c.MCPConfig.ClientConfigs {
+		if client == nil || client.Disabled {
+			continue
+		}
+		onSlug, overrides := client.ServerTypeOnSlug.CodeModeOverride()
+		if !overrides {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]MCPClientCodeModes)
+		}
+		result[client.Name] = MCPClientCodeModes{Global: client.IsCodeModeClient, OnSlug: onSlug}
 	}
 	return result
 }
@@ -10007,7 +11684,9 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string, updatedConfig *
 	// Preserve connection info (connection_type, connection_string, stdio_config) from oldConfig
 	// as these are read-only and not sent in the update request
 	c.MCPConfig.ClientConfigs[configIndex].Name = updatedConfig.Name
+	c.MCPConfig.ClientConfigs[configIndex].Description = updatedConfig.Description
 	c.MCPConfig.ClientConfigs[configIndex].IsCodeModeClient = updatedConfig.IsCodeModeClient
+	c.MCPConfig.ClientConfigs[configIndex].ServerTypeOnSlug = updatedConfig.ServerTypeOnSlug
 	c.MCPConfig.ClientConfigs[configIndex].Headers = updatedConfig.Headers
 	c.MCPConfig.ClientConfigs[configIndex].ToolsToExecute = updatedConfig.ToolsToExecute
 	c.MCPConfig.ClientConfigs[configIndex].ToolsToAutoExecute = updatedConfig.ToolsToAutoExecute
@@ -10022,6 +11701,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string, updatedConfig *
 	if updatedConfig.PerUserDiscovery != nil {
 		c.MCPConfig.ClientConfigs[configIndex].PerUserDiscovery = updatedConfig.PerUserDiscovery
 	}
+	c.MCPConfig.ClientConfigs[configIndex].LastUserCredential = updatedConfig.LastUserCredential
 	c.MCPConfig.ClientConfigs[configIndex].ToolSyncInterval = updatedConfig.ToolSyncInterval
 	c.MCPConfig.ClientConfigs[configIndex].MaxProtocolVersion = updatedConfig.MaxProtocolVersion
 	c.MCPConfig.ClientConfigs[configIndex].ToolExecutionTimeout = updatedConfig.ToolExecutionTimeout
@@ -10292,6 +11972,8 @@ func (c *Config) RedactMCPClientConfig(config *schemas.MCPClientConfig) *schemas
 		exchangeCopy.ResourcePrivateKey = exchangeCopy.ResourcePrivateKey.Redacted()
 		configCopy.TokenExchange = &exchangeCopy
 	}
+	configCopy.ClientCredentials = config.ClientCredentials.Redacted()
+	configCopy.AWSSigV4 = config.AWSSigV4.Redacted()
 
 	// Redact credentials inside the inline `oauth_config` bootstrap block.
 	// Copy the struct first — configCopy shares the pointer with the live
@@ -10975,6 +12657,7 @@ type governedConfigEntities struct {
 	warnedKeys         map[string]bool    // governed keys already logged
 	// isConfigJSONSourceOfTruth is source_of_truth "config.json", under which nothing is governed.
 	isConfigJSONSourceOfTruth bool
+	tx                        *gorm.DB // the sync's transaction, which the guard reads through
 }
 
 // governedEntitiesInConfig asks which of the teams and customers this reconcile touches are governed by
@@ -10988,9 +12671,8 @@ type governedConfigEntities struct {
 // it has; and the ones that link a rate limit this reconcile is about to write, which a file can edit
 // without touching the entity at all - the row is declared once and referenced by id.
 //
-// The rate-limit reads run inside the caller's transaction, so they see what it has already written.
-// Whether a profile governs an entity is asked of the registered guard, which reads through its own
-// connection; that is safe because this transaction never writes the table it reads.
+// The rate-limit reads, and the registered guard that says whether a profile governs an entity, run
+// inside the caller's transaction, so they see what it has already written.
 //
 // Virtual keys are governed through their owner: a team, business unit or customer holding a profile
 // governs every key under it, and what config.json declares as such a key's own - budgets, rate limits,
@@ -11031,6 +12713,7 @@ func governedEntitiesInConfig(
 		modelConfigBudgets:        map[string]bool{},
 		warnedKeys:                map[string]bool{},
 		isConfigJSONSourceOfTruth: isConfigJSONSourceOfTruth,
+		tx:                        tx,
 	}
 	if isConfigJSONSourceOfTruth {
 		return governed, nil
@@ -11073,6 +12756,15 @@ func governedEntitiesInConfig(
 		}
 	}
 
+	// A governed owner keeps the rate-limit link it has, so its row is locked before the link is read: a
+	// concurrent relink then waits for this sync instead of being overwritten with the link read here.
+	// Owners are locked in id order (customers, teams, keys), before any limit.
+	if err := lockGovernedOwnerCandidates(ctx, tx, configstoreTables.TableCustomer{}.TableName(), slices.Collect(maps.Keys(customerCandidates))); err != nil {
+		return governedConfigEntities{}, err
+	}
+	if err := lockGovernedOwnerCandidates(ctx, tx, configstoreTables.TableTeam{}.TableName(), slices.Collect(maps.Keys(teamCandidates))); err != nil {
+		return governedConfigEntities{}, err
+	}
 	for id, declaresLimits := range customerCandidates {
 		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderCustomer, id, declaresLimits)
 		if err != nil {
@@ -11196,6 +12888,9 @@ func governedEntitiesInConfig(
 		}
 	}
 	slices.Sort(touched)
+	if err := lockGovernedOwnerCandidates(ctx, tx, configstoreTables.TableVirtualKey{}.TableName(), touched); err != nil {
+		return governedConfigEntities{}, err
+	}
 	stored := map[string]*configstoreTables.TableVirtualKey{}
 	if len(touched) > 0 {
 		var rows []configstoreTables.TableVirtualKey
@@ -11328,13 +13023,26 @@ func (g *governedConfigEntities) lookup(ctx context.Context, holderKind, holderI
 	if governedBy, asked := g.answers[key]; asked {
 		return governedBy
 	}
-	governedBy, err := governance.LegacyLimitsGovernedBy(ctx, holderKind, holderID)
+	governedBy, err := governance.LegacyLimitsGovernedBy(ctx, g.tx, holderKind, holderID)
 	if err != nil {
 		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, holderID, err)
 		governedBy = governorUnknown
 	}
 	g.answers[key] = governedBy
 	return governedBy
+}
+
+// preservedRateLimitIDs lists the stored rate limits governed teams, customers and keys keep linking.
+func (g *governedConfigEntities) preservedRateLimitIDs() []string {
+	var ids []string
+	for _, links := range []map[string]*string{g.rateLimitOfCustomer, g.rateLimitOfTeam, g.rateLimitOfKey} {
+		for _, id := range links {
+			if id != nil && *id != "" {
+				ids = append(ids, *id)
+			}
+		}
+	}
+	return ids
 }
 
 // isKey reports whether a profile governs the virtual key through its owner.
@@ -11404,7 +13112,7 @@ const governorUnknown = "(unknown: the lookup failed)"
 // rare database error would cost more than one boot without a budget edit, which the next restart
 // applies.
 func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, holderKind, id string, warn bool) (governedBy string, rateLimitID *string, err error) {
-	governedBy, err = governance.LegacyLimitsGovernedBy(ctx, holderKind, id)
+	governedBy, err = governance.LegacyLimitsGovernedBy(ctx, tx, holderKind, id)
 	if err != nil {
 		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, id, err)
 		governedBy = governorUnknown
@@ -11565,35 +13273,52 @@ func (c *Config) GetA2APrivateAllowlist() []string {
 	return slices.Clone(c.ClientConfig.A2APrivateAllowlist)
 }
 
-// grantableRelayNames returns the relay names a key's relay_grants in config.json can grant: each
-// name once, and only names with a stored relay. A repeated name is dropped silently; a name no
-// relay carries (a typo, or a declaration loadRelaysConfig skipped as invalid) is dropped with a
-// warning, as other unresolvable references on a key are, so one bad grant never fails the whole
-// governance sync. The store rejects both, and the sync treats a store error as fatal.
-func grantableRelayNames(names []string, stored map[string]bool, vkID, vkName string) []string {
-	out := make([]string, 0, len(names))
-	seen := make(map[string]bool, len(names))
-	for _, name := range names {
-		if seen[name] {
+// grantableRelayGrants returns the grants a key's relay_configs in config.json can make: each relay
+// once, only relays that are stored, and only route IDs that are routes of their relay. A repeated
+// relay is dropped silently; a relay no stored relay carries (a typo, or a declaration
+// loadRelaysConfig skipped as invalid), or a route ID it does not have, is dropped with a warning, as
+// other unresolvable references on a key are, so one bad grant never fails the whole governance
+// sync. A grant whose every route was dropped is skipped. The store rejects all of these, and the
+// sync treats a store error as fatal.
+func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, stored map[string][]string, vkID, vkName string) []configstoreTables.TableVirtualKeyRelayGrant {
+	out := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(grants))
+	seen := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		if seen[g.RelayName] {
 			continue
 		}
-		seen[name] = true
-		if !stored[name] {
-			logger.Warn("virtual key %s (%s): relay_grants names relay %q, which is not configured; skipping that grant", vkID, vkName, name)
+		seen[g.RelayName] = true
+		routeIDs, ok := stored[g.RelayName]
+		if !ok {
+			logger.Warn("virtual key %s (%s): relay_configs names relay %q, which is not configured; skipping that grant", vkID, vkName, g.RelayName)
 			continue
 		}
-		out = append(out, name)
+		// A missing or empty list allows no route, as allowed_models does, so the grant is skipped.
+		routes := g.Routes
+		if len(routes) == 0 {
+			continue
+		}
+		if err := configstoreTables.ValidateRelayGrantRoutes(routes); err != nil {
+			logger.Warn("virtual key %s (%s): relay_configs for relay %q: %v; skipping that grant", vkID, vkName, g.RelayName, err)
+			continue
+		}
+		if !routes.IsUnrestricted() {
+			kept := make(schemas.WhiteList, 0, len(routes))
+			for _, id := range routes {
+				if slices.Contains(routeIDs, id) {
+					kept = append(kept, id)
+					continue
+				}
+				logger.Warn("virtual key %s (%s): relay_configs names route %q, which relay %q does not have; skipping that route", vkID, vkName, id, g.RelayName)
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			routes = kept
+		}
+		out = append(out, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: routes})
 	}
 	return out
-}
-
-// relayGrantNames returns the relay names a key's relay_grants declare, in file order.
-func relayGrantNames(grants []configstoreTables.TableVirtualKeyRelayGrant) []string {
-	names := make([]string, 0, len(grants))
-	for _, g := range grants {
-		names = append(names, g.RelayName)
-	}
-	return names
 }
 
 // grantableAgentNames returns the agent names a new key's agent_grants in config.json can grant:
@@ -11624,4 +13349,147 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 		out = append(out, g.AgentName)
 	}
 	return out, nil
+}
+
+// SupportsDecisions reports whether the listed model serves decisions natively,
+// by the rule the provider's Decision call gates on, so the listing neither
+// offers a model the request would reject nor hides one it would serve. A
+// custom provider is gated by its allowed requests alone: every model when it
+// allows decisions on a base that serves them (Typesafe, serving Laya, Nimble,
+// or Clef, OpenAI, exposing /v1/decisions, or vLLM and SGLang, serving
+// /v1/systemone for every loaded model), since its server rejects a
+// model it does not serve. A custom provider on the Gemini base lists only
+// Gemini Decision models, as its Decision gates them, since the same server
+// serves chat models too. Typesafe lists every model, and any other provider
+// a model the datasheet marks supports_decisions, or without a row the
+// provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
+// System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
+// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
+// gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
+// and SGLang serve decisions for every model they load, so every listed model qualifies.
+// Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
+// serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
+// its datasheet row). A key alias is checked as the model it points at, as the
+// request path checks it; on Azure the alias is the model name and its target a
+// deployment name of the user's choosing, so the alias name is checked too.
+func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string) bool {
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
+			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
+				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
+				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
+	}
+	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+		return true
+	}
+	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))
+}
+
+// UsesDecisionClassifier checks the model capability. A custom provider or a
+// vLLM server can expose a Decisions route while also hosting ordinary chat models.
+func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed string) bool {
+	model := c.decisionAliasTarget(provider, listed)
+	base := provider
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		base = custom.BaseProviderType
+		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
+			return false
+		}
+	}
+	if row := schemas.ResolveModelCaps(provider, model).Record(); row != nil && row.SupportsDecisions != nil {
+		return *row.SupportsDecisions
+	}
+	return base == schemas.Typesafe || nativeDecisionModel(base, listed, model)
+}
+
+// SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
+func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed string) bool {
+	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
+}
+
+func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
+	var fallback bool
+	switch {
+	case provider == schemas.OpenAI:
+		fallback = schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.Azure:
+		fallback = schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model) ||
+			schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.OpenRouter:
+		fallback = schemas.IsTypesafeModel(model)
+	case provider == schemas.Cloudflare:
+		fallback = schemas.IsClefModel(model)
+	case provider == schemas.Perplexity:
+		fallback = schemas.IsPerplexityDeciderModel(model)
+	case provider == schemas.Ollama:
+		fallback = schemas.IsOllamaDecisionModel(model)
+	case provider == schemas.Databricks:
+		fallback = schemas.IsDatabricksDecisionModel(model)
+	case provider == schemas.Baseten:
+		fallback = schemas.IsBasetenDecisionModel(model)
+	case provider == schemas.Gemini:
+		fallback = schemas.IsGeminiDecisionModel(model)
+	case provider == schemas.Fireworks:
+		fallback = schemas.IsFireworksDecisionModel(model)
+	}
+	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
+// customDecisionProviderConfig returns the provider's custom configuration, or nil for
+// a built-in provider or one that is not configured.
+func (c *Config) customDecisionProviderConfig(provider schemas.ModelProvider) *schemas.CustomProviderConfig {
+	config, err := c.GetProviderConfigRaw(provider)
+	if err != nil {
+		return nil
+	}
+	return config.CustomProviderConfig
+}
+
+// decisionAliasTarget returns the model a key alias points at, in the order the
+// request path resolves it (schemas.ResolveCanonicalModel): the alias's
+// ModelName, then its ModelID. A name that is not an alias is returned as is.
+// The listing names key aliases as models, and a capability lookup on the
+// alias itself finds nothing, so it is resolved through the catalog's alias
+// index first, as GetModelCapabilityEntryForModel does for the details listing.
+func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model string) string {
+	catalog := c.ModelCatalog
+	if catalog == nil {
+		return model
+	}
+	owner, ok := catalog.ResolveAlias(provider, model)
+	if !ok {
+		return model
+	}
+	if name := owner.Config.ModelName; name != nil && *name != "" {
+		return *name
+	}
+	if owner.Config.ModelID != "" {
+		return owner.Config.ModelID
+	}
+	return model
+}
+
+// SupportsClassifierText permits uncatalogued deployments and known conversational models.
+func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model string) bool {
+	// Classifier prompts are chat requests.
+	if custom := c.customDecisionProviderConfig(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+		return false
+	}
+	if c.UsesDecisionClassifier(provider, model) {
+		return false
+	}
+	if c.ModelCatalog == nil {
+		return true
+	}
+	entry := c.ModelCatalog.GetModelCapabilityEntryForModel(model, provider)
+	if entry == nil {
+		return true
+	}
+	switch entry.Mode {
+	case "", "chat", "responses":
+		return true
+	default:
+		return false
+	}
 }

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -422,9 +425,64 @@ func TestCustomUserAgentMappingOverridesBuiltInDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 
 	if got := plugin.detectAppFromUserAgent("claude-cli/2.1.168 (external, cli)"); got != "Internal Claude Wrapper" {
 		t.Fatalf("expected custom app mapping, got %q", got)
+	}
+	if got := plugin.detectAppFromUserAgent("Claude-CLI/2.1.168"); got != "Internal Claude Wrapper" {
+		t.Fatalf("expected regex mapping to ignore case, got %q", got)
+	}
+}
+
+// A mapping written by another node reaches this node's matcher only through a reload.
+func TestUserAgentMappingWriteNeedsReloadToTakeEffect(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close(context.Background())
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	require.NoError(t, store.CreateUserAgentMapping(context.Background(), &logstore.UserAgentMapping{
+		ID: "peer-mapping", Pattern: "phareos-lint", MatchType: string(schemas.UserAgentMappingMatchTypeContains),
+		App: "phareos lint", IsActive: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, "phareos lint", plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, store.DeleteUserAgentMapping(context.Background(), "peer-mapping"))
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+}
+
+// Values longer than their columns (and the schema's maxLength) are a client
+// fault, refused before they reach the store; limits count characters, as
+// varchar does.
+func TestValidateUserAgentMappingRejectsOversizedValues(t *testing.T) {
+	mime := func(s string) *string { return &s }
+	cases := []struct {
+		name    string
+		mapping logstore.UserAgentMapping
+		wantErr bool
+	}{
+		{"pattern at limit", logstore.UserAgentMapping{Pattern: strings.Repeat("p", 512), MatchType: "contains", App: "a"}, false},
+		{"pattern over limit", logstore.UserAgentMapping{Pattern: strings.Repeat("p", 513), MatchType: "contains", App: "a"}, true},
+		{"app at limit in characters", logstore.UserAgentMapping{Pattern: "p", MatchType: "contains", App: strings.Repeat("é", 128)}, false},
+		{"app over limit", logstore.UserAgentMapping{Pattern: "p", MatchType: "contains", App: strings.Repeat("a", 129)}, true},
+		{"logo_mime at limit", logstore.UserAgentMapping{Pattern: "p", MatchType: "contains", App: "a", LogoMime: mime(strings.Repeat("m", 128))}, false},
+		{"logo_mime over limit", logstore.UserAgentMapping{Pattern: "p", MatchType: "contains", App: "a", LogoMime: mime(strings.Repeat("m", 129))}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateUserAgentMapping(&tc.mapping)
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidUserAgentMapping)
+		})
 	}
 }
 
@@ -449,6 +507,7 @@ func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-custom-app-context")
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
@@ -620,6 +679,75 @@ func (c *captureObsPlugin) Inject(_ context.Context, trace *schemas.Trace) error
 // tokens, request type, and enrichment dimensions, so the trace-fed connectors
 // (Datadog/BigQuery/Splunk/OTEL/Kafka/Pub-Sub) can record batch/video cost that the
 // async settlement path would otherwise keep out of the tracing pipeline entirely.
+// relayTraceCapture copies the attributes of each relay span the tracer flushes; the trace itself is
+// reused once Inject returns, so it is read here.
+type relayTraceCapture struct {
+	spans chan map[string]any
+	dims  chan map[string]string // optional; the trace's x-bf-dim-* dimensions
+}
+
+func (c *relayTraceCapture) GetName() string { return "relay-trace-capture" }
+func (c *relayTraceCapture) Cleanup() error  { return nil }
+func (c *relayTraceCapture) Inject(_ context.Context, trace *schemas.Trace) error {
+	if c.dims != nil {
+		c.dims <- maps.Clone(schemas.TraceDimensions(trace.Attributes))
+	}
+	for _, span := range trace.Spans {
+		if span != nil && span.Kind == schemas.SpanKindRelay {
+			c.spans <- maps.Clone(span.Attributes)
+		}
+	}
+	return nil
+}
+
+// A settled relay job is reported as a one-span relay trace marked as a settlement, carrying the
+// job's cost and its relay, route and key, so the trace-fed connectors count it in relay cost.
+func TestEmitRelaySettlementEmitsAMarkedRelaySpan(t *testing.T) {
+	logger := testLogger{}
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, logger), nil, logger)
+	capture := &relayTraceCapture{spans: make(chan map[string]any, 1), dims: make(chan map[string]string, 2)}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
+	plugin := &LoggerPlugin{ctx: context.Background()}
+	plugin.SetSettlementTracer(tracer)
+
+	cost := 0.3
+	plugin.EmitRelaySettlement(context.Background(), &logstore.RelayLog{ID: "job-row", RelayName: "textract", RoutePath: "/v1/textract",
+		JobID: schemas.Ptr("j-1"), Cost: &cost, VirtualKeyID: schemas.Ptr("vk-1"), VirtualKeyName: schemas.Ptr("team-key"),
+		UserID: schemas.Ptr("u-1"), UserEmail: schemas.Ptr("ada@example.com"), App: schemas.Ptr("Custom Mapped App"), UserAgent: schemas.Ptr("claude-cli/1.0.0"),
+		TeamIDsParsed: []string{"t-1", "t-2"}, TeamNamesParsed: []string{"Search", "Docs"}}, map[string]string{"region": "eu-west"})
+	select {
+	case dims := <-capture.dims:
+		require.Equal(t, map[string]string{"region": "eu-west"}, dims, "the start call's custom labels")
+	case <-time.After(2 * time.Second):
+		t.Fatal("no settlement trace was flushed")
+	}
+	select {
+	case attrs := <-capture.spans:
+		require.Equal(t, true, attrs[schemas.AttrBifrostRelayJobSettlement])
+		require.Equal(t, 0.3, attrs[schemas.AttrBifrostRelayCost])
+		require.Equal(t, "textract", attrs[schemas.AttrBifrostRelayName])
+		require.Equal(t, "/v1/textract", attrs[schemas.AttrBifrostRelayRoutePath])
+		require.Equal(t, "j-1", attrs[schemas.AttrBifrostRelayJobID])
+		require.Equal(t, "team-key", attrs[schemas.AttrBifrostVirtualKeyName])
+		// The same enrichment a live relay or LLM span carries: user, app and every team.
+		require.Equal(t, "u-1", attrs[schemas.AttrBifrostUserID])
+		require.Equal(t, "ada@example.com", attrs[schemas.AttrBifrostUserEmail])
+		require.Equal(t, schemas.DetectAppFromUserAgent("claude-cli/1.0.0"), attrs[schemas.AttrBifrostApp], "the live span's built-in label, not the row's custom mapping")
+		require.NotEqual(t, "Custom Mapped App", attrs[schemas.AttrBifrostApp])
+		require.Equal(t, []string{"t-1", "t-2"}, attrs[schemas.AttrBifrostTeamIDs])
+	case <-time.After(2 * time.Second):
+		t.Fatal("no settlement trace was flushed")
+	}
+
+	// A job row without a charge reports nothing.
+	plugin.EmitRelaySettlement(context.Background(), &logstore.RelayLog{ID: "unpriced", RelayName: "textract"}, nil)
+	select {
+	case <-capture.spans:
+		t.Fatal("an unpriced job row emitted a trace")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 	logger := testLogger{}
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, logger), nil, logger)
@@ -1327,6 +1455,21 @@ func TestApplyInternalCallCostsRoutingOwnershipAndBudgetFlag(t *testing.T) {
 // the case where stream accumulation already captured token usage on a failed
 // request but no cost was computed: cost must still be backfilled, and the
 // already-parsed token counters must be left untouched (not double-applied).
+// A failed request's billed usage carries the processing region; the row records
+// it so repricing applies the same regional uplift.
+func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o"}
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
+	}
+}
+
 func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t *testing.T) {
 	store := newTestStore(t)
 	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
@@ -2262,6 +2405,10 @@ func (signInCredStore) ForceRefresh(*schemas.BifrostContext, *schemas.MCPClientC
 
 func (signInCredStore) AdminConnectionHeaders(context.Context, *schemas.MCPClientConfig) (http.Header, error) {
 	return http.Header{}, nil
+}
+func (signInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	_, err := try(http.Header{})
+	return err
 }
 
 // noCallerDiscoveries keeps no caller's discovery, so every caller is offered the connect tool.
@@ -3487,8 +3634,9 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
 	plugin := &LoggerPlugin{
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, 10),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, 10),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 
 	traceID := "trace-retry-test"
@@ -3555,8 +3703,9 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 func injectAndCollect(t *testing.T, entries []*logstore.Log, upstreamMs, overheadMs float64) map[string]*logstore.Log {
 	t.Helper()
 	plugin := &LoggerPlugin{
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, len(entries)),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, len(entries)),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 	traceID := "trace-overhead-order"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -3642,7 +3791,7 @@ func TestInject_OverheadTieBrokenByID(t *testing.T) {
 // upstream, the first row reaches back to the request start, the last row reaches the
 // request end, and upstream spent between the rows (a tool call) lands on neither.
 func TestInject_SequentialAttemptsEachCarryOwnLatency(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
 	traceID := "trace-agent-turns"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
@@ -3733,6 +3882,34 @@ func TestConvertToProcessedStreamResponseUsesResponsesStreamTypeForWebSocketResp
 	}
 	if processed.StreamType != "responses" {
 		t.Fatalf("expected stream type responses, got %s", processed.StreamType)
+	}
+}
+
+func TestApplyRealtimeOutputToEntryKeepsAvatarUsage(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{},
+			Usage:  &schemas.ResponsesResponseUsage{Avatar: &schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+			},
+		},
+	}
+
+	plugin.applyRealtimeOutputToEntry(entry, result, false, true)
+	if err := entry.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	if entry.TokenUsageParsed == nil || entry.TokenUsageParsed.Avatar == nil {
+		t.Fatalf("TokenUsageParsed = %+v, want the avatar time kept", entry.TokenUsageParsed)
+	}
+	if got := *entry.TokenUsageParsed.Avatar; got != (schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}) {
+		t.Fatalf("TokenUsageParsed.Avatar = %+v, want 308 s standard", got)
+	}
+	if !strings.Contains(entry.TokenUsage, `"avatar":{"seconds":308,"tier":"standard"}`) {
+		t.Fatalf("stored TokenUsage = %s, want the avatar time in it", entry.TokenUsage)
 	}
 }
 
@@ -4447,7 +4624,7 @@ func TestGuardrailMetadataForLogReadsContextWithoutResponse(t *testing.T) {
 	if metadata == nil || len(metadata.JudgeCalls) != 1 {
 		t.Fatalf("guardrail metadata = %#v; want one context judge call", metadata)
 	}
-	if metadata.JudgeCalls[0] != requireCall {
+	if !reflect.DeepEqual(metadata.JudgeCalls[0], requireCall) {
 		t.Fatalf("guardrail call = %#v; want %#v", metadata.JudgeCalls[0], requireCall)
 	}
 }
@@ -6687,13 +6864,50 @@ func BenchmarkRelayLogHooks(b *testing.B) {
 }
 
 func TestRelayLogQueryRedaction(t *testing.T) {
-	got := redactQuery("q=private-search&api_key=sk-123&access_token=tok&page=2&Signature=abc&flag")
+	got := redactQuery("q=private-search&api_key=sk-123&access_token=tok&page=2&Signature=abc&X-Amz-Credential=akid&pwd=hunter2&flag")
+	require.NotContains(t, got, "akid", "the AWS presign parameters job validation refuses are masked too")
+	require.NotContains(t, got, "hunter2")
 	require.NotContains(t, got, "sk-123")
 	require.NotContains(t, got, "tok&")
 	require.NotContains(t, got, "abc")
 	require.Contains(t, got, "q=private-search", "ordinary parameters are kept")
 	require.Contains(t, got, "page=2")
 	require.True(t, strings.HasSuffix(got, "&flag"), "a parameter without a value is kept as is")
+}
+
+// The job row is filed under the relay that served the start call, even when the entry found by a
+// shared x-request-id belongs to another relay's call in flight.
+func TestRelayJobRowTakesTheRelayFromTheReply(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(nil, nil, true)
+	plugin.batchStore = store
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "shared", RelayName: "slowrelay"}, "textract", &schemas.RelayJobHandle{ID: "j-77", Params: `{"job":{}}`}, nil)
+	require.Len(t, store.jobs, 1)
+	for _, row := range store.jobs {
+		require.Equal(t, "textract", row.Provider)
+	}
+}
+
+// A job keeps only its start call's x-bf-dim-* values, for the settlement's metrics labels; its
+// names and email come from the start call's own row when it settles, so none are stored with it.
+func TestRelayJobRecordKeepsOnlyTheStartDimensions(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(nil, nil, true)
+	plugin.batchStore = store
+	start := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", RoutePath: "/v1/textract",
+		App: schemas.Ptr("curl"), UserAgent: schemas.Ptr("curl/8.7.1"), VirtualKeyName: schemas.Ptr("team-key"), UserEmail: schemas.Ptr("a@b.c")}
+	plugin.recordEndpointJob(start, "textract", &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"status_path":"s"}}`}, map[string]string{"region": "eu-west"})
+	require.Len(t, store.jobs, 1)
+	for _, row := range store.jobs {
+		require.NotNil(t, row.Params)
+		var params map[string]any
+		require.NoError(t, json.Unmarshal([]byte(*row.Params), &params))
+		// The whole stored value: the relay's snapshot as it was and the dimensions, nothing else.
+		require.Equal(t, map[string]any{
+			"job":        map[string]any{"status_path": "s"},
+			"dimensions": map[string]any{"region": "eu-west"},
+		}, params)
+	}
 }
 
 func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
@@ -6703,7 +6917,7 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	job := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`}
 
 	first := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", BudgetIDsParsed: []string{"budget-1"}}
-	plugin.recordEndpointJob(first, job)
+	plugin.recordEndpointJob(first, "", job, nil)
 	require.Len(t, store.jobs, 1)
 	var row *cstables.TableProviderJob
 	for _, r := range store.jobs {
@@ -6715,18 +6929,64 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	require.Equal(t, `["budget-1"]`, *row.BudgetIDs)
 	require.Equal(t, "req-1", *row.SourceLogID)
 
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, job)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", job, nil)
 	require.Len(t, store.jobs, 1, "a retried start while the job is open records nothing new")
 
 	row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, job)
-	require.Len(t, store.jobs, 2, "an id reused after settlement is a new job")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, job)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", job, nil)
+	require.Len(t, store.jobs, 1, "a start retried after its job was charged is not charged again")
+
+	reusing := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3b", RequestID: "req-3b", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 2, "with reused_id_is_new_job an id reused after settlement is a new job")
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, "", reusing, nil)
 	require.Len(t, store.jobs, 2, "a retried start of the reused job dedupes against its slot")
 
 	store.fail = errors.New("database is down")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`})
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, "", &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`}, nil)
 	require.Len(t, store.jobs, 2, "a lookup error records nothing rather than risk a duplicate row")
+}
+
+// Jobs are filed under their status check, so a start route edited between two starts files the same
+// job in the same place: a retry is still one job, and reused_id_is_new_job still opens the next
+// generation rather than a fresh first one.
+func TestRelayJobRowFollowsTheStatusCheckAcrossStartRouteEdits(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(nil, nil, true)
+	plugin.batchStore = store
+	key := relay.JobPollKey(schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"})
+	before := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract"}, "", before, nil)
+	after := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"usage":{"cost_per_request":0.2}}}`, RouteKey: key}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", after, nil)
+	require.Len(t, store.jobs, 1, "a start retried after the start route was edited is the same job")
+
+	for _, row := range store.jobs {
+		row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
+	}
+	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 2)
+	gen2, _ := jobaccounting.RelayJobRowID("textract", key, "j-1", 2)
+	require.Contains(t, store.jobs, gen2, "a reused id after settlement opens the next generation of the same job")
+}
+
+// An id reused more than 64 times still takes the next generation slot, and a retried start of it
+// (here sharing the caller's x-request-id) dedupes against that slot.
+func TestRelayJobRowPastSixtyFourGenerationsTakesTheNextSlot(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(nil, nil, true)
+	plugin.batchStore = store
+	for gen := 1; gen <= 64; gen++ {
+		id, scoped := jobaccounting.RelayJobRowID("textract", "", "j-1", gen)
+		store.jobs[id] = &cstables.TableProviderJob{ID: id, JobID: scoped, AccountingStatus: cstables.ProviderJobAccountingStatusAccounted}
+	}
+	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 65)
+	gen65, _ := jobaccounting.RelayJobRowID("textract", "", "j-1", 65)
+	require.Contains(t, store.jobs, gen65)
 }
 
 func clientIPTestContext(requestID string) *schemas.BifrostContext {
@@ -7023,6 +7283,22 @@ func TestRelayReconcileCarriesRetainedContent(t *testing.T) {
 	require.NotContains(t, visible, logstore.RelayRetainedPathUpdate, "a visible row carries nothing extra")
 }
 
+// A start call that outlived the stale sweep is reconciled by an update, which carries job_debug so
+// an untracked job keeps its reason, not only its job_status.
+func TestRelayReconcileKeepsTheUntrackedReason(t *testing.T) {
+	entry := &logstore.RelayLog{ID: "row"}
+	applyEndpointUsage(entry, &schemas.RelayUsage{Cost: 0.01, JobUntracked: "the reply has no job id at JobId"})
+	updates := relayLogUpdateColumns(entry, false)
+	require.Equal(t, schemas.Ptr(logstore.RelayJobOutcomeUntracked), updates["job_status"])
+	raw, ok := updates["job_debug"].(string)
+	require.True(t, ok, "job_debug is in the update")
+	require.Contains(t, raw, `"outcome":"untracked"`)
+	require.Contains(t, raw, "the reply has no job id at JobId")
+
+	plain := relayLogUpdateColumns(&logstore.RelayLog{ID: "row"}, false)
+	require.NotContains(t, plain, "job_debug", "a call with no job leaves job_debug alone")
+}
+
 // streamAccount serves one provider whose upstream is a test server.
 type streamAccount struct {
 	provider schemas.ModelProvider
@@ -7252,4 +7528,279 @@ func TestIdleTimedOutStreamEstimatedFromRealAccumulator(t *testing.T) {
 	require.Equal(t, 8, usage.PromptTokens)
 	require.Equal(t, 1, usage.CompletionTokens)
 	require.NotNil(t, usage.Estimation)
+}
+
+// A speech session knows the text it spoke only when it ends, so it reports it with its final response, and that
+// text is the row's input, as the text of a speech request is.
+func TestApplySpeechSessionInputRecordsTheTextTheSessionSpoke(t *testing.T) {
+	final := &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{
+		Type:         schemas.SpeechStreamResponseTypeDone,
+		SessionInput: "Hello world.",
+	}}
+
+	entry := &logstore.Log{}
+	applySpeechSessionInput(entry, final, true)
+	require.NotNil(t, entry.SpeechInputParsed)
+	require.Equal(t, "Hello world.", entry.SpeechInputParsed.Input)
+
+	hidden := &logstore.Log{}
+	applySpeechSessionInput(hidden, final, false)
+	require.Nil(t, hidden.SpeechInputParsed, "content logging is off")
+
+	silent := &logstore.Log{}
+	applySpeechSessionInput(silent, &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{}}, true)
+	applySpeechSessionInput(silent, &schemas.BifrostResponse{}, true)
+	applySpeechSessionInput(silent, nil, true)
+	require.Nil(t, silent.SpeechInputParsed, "a response that reports no text leaves the input alone")
+}
+
+// A speech stream with no audio has no speech output to keep: a speech session streams its audio to the client and
+// keeps none, so its row would otherwise carry an empty output that the logs page shows as a player with nothing to play.
+func TestApplyStreamingOutputToEntryKeepsSpeechOutputOnlyWhenThereIsAudio(t *testing.T) {
+	plugin := &LoggerPlugin{}
+
+	spoken := &logstore.Log{}
+	plugin.applyStreamingOutputToEntry(spoken, &streaming.ProcessedStreamResponse{
+		Data: &streaming.AccumulatedData{AudioOutput: &schemas.BifrostSpeechResponse{Audio: []byte("ABC")}},
+	}, false, true)
+	require.NotNil(t, spoken.SpeechOutputParsed)
+	require.Equal(t, []byte("ABC"), spoken.SpeechOutputParsed.Audio)
+
+	silent := &logstore.Log{}
+	plugin.applyStreamingOutputToEntry(silent, &streaming.ProcessedStreamResponse{
+		Data: &streaming.AccumulatedData{AudioOutput: &schemas.BifrostSpeechResponse{}},
+	}, false, true)
+	require.Nil(t, silent.SpeechOutputParsed, "no audio, nothing to keep")
+}
+
+// A speech session is a socket that stays open as long as its client likes, which an HTTP speech stream is not, so its
+// row has an object of its own and the logs page can tell the two apart.
+func TestPreLLMHookLogsASpeechSessionUnderItsOwnObject(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	require.NoError(t, err)
+	req := &schemas.BifrostRequest{RequestType: schemas.SpeechStreamRequest, SpeechRequest: &schemas.BifrostSpeechRequest{
+		Provider: schemas.Elevenlabs, Model: "eleven_v4_turbo", Input: &schemas.SpeechInput{},
+	}}
+
+	for _, tc := range []struct {
+		requestID string
+		session   bool
+		want      string
+	}{
+		{"speech-session-1", true, "speech.session"},
+		{"speech-http-stream-1", false, "speech_stream"},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, tc.requestID)
+		if tc.session {
+			ctx.SetValue(schemas.BifrostContextKeySpeechSession, true)
+		}
+		_, _, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		pending, ok := plugin.pendingLogsEntries.Load(tc.requestID)
+		require.True(t, ok, tc.requestID)
+		require.Equal(t, tc.want, pending.(*PendingLogData).InitialData.Object, tc.requestID)
+	}
+	require.NoError(t, plugin.Cleanup())
+}
+
+// BenchmarkSpeechSessionContextLookup is the only work the session's own object adds to the request path: one
+// context read for a speech stream, and none for any other request type.
+func BenchmarkSpeechSessionContextLookup(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		session bool
+	}{{"session", true}, {"http stream", false}} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
+			ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-1")
+			if tc.session {
+				ctx.SetValue(schemas.BifrostContextKeySpeechSession, true)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if speechSession, _ := ctx.Value(schemas.BifrostContextKeySpeechSession).(bool); speechSession != tc.session {
+					b.Fatal("wrong object")
+				}
+			}
+		})
+	}
+}
+
+// Status-check settles are bounded: one per job, and maxRelaySettles at once; the rest wait for the sweeper.
+func TestAdmitRelaySettleIsBounded(t *testing.T) {
+	p := &LoggerPlugin{}
+	release, ok := p.admitRelaySettle("relay\x00j1")
+	require.True(t, ok)
+	_, again := p.admitRelaySettle("relay\x00j1")
+	require.False(t, again, "a second check of the same job is left to the first")
+	release()
+	release, ok = p.admitRelaySettle("relay\x00j1")
+	require.True(t, ok, "admitted again once the first finished")
+	release()
+
+	var releases []func()
+	for i := range maxRelaySettles {
+		r, ok := p.admitRelaySettle(fmt.Sprintf("relay\x00job-%d", i))
+		require.True(t, ok)
+		releases = append(releases, r)
+	}
+	_, full := p.admitRelaySettle("relay\x00one-more")
+	require.False(t, full, "past the cap the check is left to the sweeper")
+	for _, r := range releases {
+		r()
+	}
+	r, ok := p.admitRelaySettle("relay\x00one-more")
+	require.True(t, ok)
+	r()
+}
+
+// A job route whose reply named no usable job id marks its row as an untracked job with the reason,
+// so a fee-only charge is visible rather than silent.
+func TestRelayUntrackedJobMarksTheStartRow(t *testing.T) {
+	entry := &logstore.RelayLog{}
+	applyEndpointUsage(entry, &schemas.RelayUsage{Cost: 0.01, JobUntracked: "the reply has no job id at JobId"})
+	require.NotNil(t, entry.JobStatus)
+	require.Equal(t, logstore.RelayJobOutcomeUntracked, *entry.JobStatus)
+	require.NotNil(t, entry.JobDebugParsed)
+	require.Equal(t, logstore.RelayJobOutcomeUntracked, entry.JobDebugParsed.Outcome)
+	require.Equal(t, "the reply has no job id at JobId", entry.JobDebugParsed.LastError)
+	require.Nil(t, entry.JobID, "no job id was read, so none is stored")
+	require.NotNil(t, entry.Cost)
+	require.Equal(t, 0.01, *entry.Cost, "the fee is still charged")
+
+	tracked := &logstore.RelayLog{}
+	applyEndpointUsage(tracked, &schemas.RelayUsage{Job: &schemas.RelayJobHandle{ID: "j-1"}})
+	require.Equal(t, "started", *tracked.JobStatus)
+	require.Nil(t, tracked.JobDebugParsed)
+}
+
+// TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows pins that a successful realtime turn on an
+// errors_only provider stores no raw payload, while its transcript is still built from the raw request.
+func TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+				RawRequest:  `{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hello."}`,
+				RawResponse: `{"type":"response.done"}`,
+			},
+		},
+	}
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores the turn", false, logStatusSuccess, true},
+		{"errors_only clears a successful turn", true, logStatusSuccess, false},
+		{"errors_only keeps a failed turn", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+
+			entry := &logstore.Log{Status: tt.status}
+			plugin.applyRealtimeOutputToEntry(entry, result, true, true)
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+			if len(entry.InputHistoryParsed) != 1 {
+				t.Fatalf("len(InputHistoryParsed) = %d, want the user transcript in every mode", len(entry.InputHistoryParsed))
+			}
+		})
+	}
+}
+
+// TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode pins that a provider in
+// raw_request_response_mode errors_only keeps the raw preview off successful rows.
+func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores on success", false, logStatusSuccess, true},
+		{"errors_only skips success", true, logStatusSuccess, false},
+		{"errors_only stores on error", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadRequestPreview, "request-preview")
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadResponsePreview, "response-preview")
+
+			entry := &logstore.Log{Status: tt.status}
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if !entry.IsLargePayloadRequest || !entry.IsLargePayloadResponse {
+				t.Fatal("large payload flags must be set in every mode")
+			}
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+
+			// Raw payloads already on the row (captured for a request that asked for them back)
+			// follow the same rule.
+			captured := &logstore.Log{Status: tt.status, RawRequest: "captured-request", RawResponse: "captured-response"}
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, false)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, false)
+			applyLargePayloadPreviewsToEntry(ctx, captured, true)
+			if stored := captured.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw request kept = %v, want %v", stored, tt.wantStored)
+			}
+			if stored := captured.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}
+
+// BenchmarkApplyServedTierToEntry measures the per-request step that copies the served tier onto a
+// log entry, including the processing region fallback: a response with no region, one served from a
+// configured regional endpoint, and one whose provider reported its own region.
+func BenchmarkApplyServedTierToEntry(b *testing.B) {
+	reported := "global"
+	cases := []struct {
+		name   string
+		region schemas.ProcessingRegion
+		geo    *string
+	}{
+		{"no region", schemas.ProcessingRegionNone, nil},
+		{"configured region", schemas.ProcessingRegionUS, nil},
+		{"provider reported region", schemas.ProcessingRegionUS, &reported},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: tc.geo,
+				ExtraFields:  schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, ProcessingRegion: tc.region}},
+			}}
+			usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+			entry := &logstore.Log{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				entry.InferenceGeo = nil
+				applyServedTierToEntry(entry, result, usage)
+			}
+		})
+	}
 }

@@ -129,11 +129,24 @@ func (h *RelaysHandler) RegisterLogRoutes(r *router.Router, middlewares ...schem
 // redacted.
 type relayView struct {
 	*schemas.RelayConfig
-	URL string `json:"url"` // the path callers use, /relay/{name}
+	URL        string `json:"url"`                   // the path callers use, /relay/{name}
+	MatchOrder []int  `json:"match_order,omitempty"` // route indices in the order the gateway tries them
 }
 
 func endpointView(cfg *schemas.RelayConfig) relayView {
 	return relayView{RelayConfig: cfg.Redacted(), URL: "/relay/" + cfg.Name}
+}
+
+// view is endpointView with the order the gateway tries the relay's routes in, ranked from this
+// config the way the gateway ranks it when it builds the relay.
+func (h *RelaysHandler) view(cfg *schemas.RelayConfig) relayView {
+	v := endpointView(cfg)
+	// Ranked from the config being returned, the same way the gateway ranks it when it builds the
+	// relay, so routes and order always describe one version, even mid-update.
+	if len(cfg.Routes) > 0 {
+		v.MatchOrder = relay.RouteMatchOrder(cfg.Routes)
+	}
+	return v
 }
 
 func (h *RelaysHandler) list(ctx *fasthttp.RequestCtx) {
@@ -165,18 +178,24 @@ func (h *RelaysHandler) list(ctx *fasthttp.RequestCtx) {
 		h.storeError(ctx, err)
 		return
 	}
-	matches := make([]relayView, 0, len(cfgs))
+	matches := make([]*schemas.RelayConfig, 0, len(cfgs))
 	for _, cfg := range cfgs {
 		if search != "" && !strings.Contains(strings.ToLower(cfg.Name), search) && !strings.Contains(strings.ToLower(cfg.Description), search) {
 			continue
 		}
-		matches = append(matches, endpointView(cfg))
+		matches = append(matches, cfg)
 	}
 	page := matches[min(offset, len(matches)):]
 	if limit > 0 && len(page) > limit {
 		page = page[:limit]
 	}
-	SendJSON(ctx, map[string]any{"relays": page, "count": len(page), "total_count": len(matches)})
+	// Each relay's view (its route order) is built only for the page returned; the order depends on
+	// that relay's own routes alone, so paging first changes nothing in the response.
+	views := make([]relayView, 0, len(page))
+	for _, cfg := range page {
+		views = append(views, h.view(cfg))
+	}
+	SendJSON(ctx, map[string]any{"relays": views, "count": len(views), "total_count": len(matches)})
 }
 
 // relaysMaxPageSize bounds one page of the relay list.
@@ -190,7 +209,7 @@ func (h *RelaysHandler) get(ctx *fasthttp.RequestCtx) {
 		h.storeError(ctx, err)
 		return
 	}
-	SendJSON(ctx, endpointView(cfg))
+	SendJSON(ctx, h.view(cfg))
 }
 
 func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
@@ -211,7 +230,7 @@ func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.created", "relay", cfg.Name, cfg.Name, nil, endpointView(stored))
-	SendJSONWithStatus(ctx, endpointView(stored), fasthttp.StatusCreated)
+	SendJSONWithStatus(ctx, h.view(stored), fasthttp.StatusCreated)
 }
 
 func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
@@ -234,13 +253,25 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
+	// Removing a route prunes its ID from stored grants, so the keys granted the relay are read
+	// first and reloaded after, as a delete does. A route sent back with its ID is kept.
+	var granted []string
+	if removesRoutes(previous, &cfg) {
+		if granted, err = h.manager.GrantedVirtualKeyIDs(workCtx, name); err != nil {
+			h.storeError(ctx, err)
+			return
+		}
+	}
 	updated, err := h.relayManager.UpdateRelay(workCtx, name, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
 	}
+	if removesRoutes(previous, updated) {
+		h.reloadGrantedVirtualKeys(workCtx, granted)
+	}
 	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
-	SendJSON(ctx, endpointView(updated))
+	SendJSON(ctx, h.view(updated))
 }
 
 func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
@@ -263,9 +294,19 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
-// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a delete took
-// away, as the Agent Gateway handler does after an agent grant change. A failed reload is
-// logged; the key is refreshed on its next reload.
+// removesRoutes reports whether next leaves out a route ID previous has.
+func removesRoutes(previous, next *schemas.RelayConfig) bool {
+	for _, route := range previous.Routes {
+		if !slices.ContainsFunc(next.Routes, func(r schemas.RelayRouteConfig) bool { return r.ID == route.ID }) {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a relay delete or
+// route removal changed, as the Agent Gateway handler does after an agent grant change. A failed
+// reload is logged; the key is refreshed on its next reload.
 func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []string) {
 	if h.vkReloader == nil {
 		return
@@ -275,7 +316,7 @@ func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []stri
 			continue
 		}
 		if _, err := h.vkReloader.ReloadVirtualKey(ctx, id); err != nil {
-			logger.Error("failed to reload virtual key %s after relay delete: %v", id, err)
+			logger.Error("failed to reload virtual key %s after relay change: %v", id, err)
 		}
 	}
 }
@@ -463,7 +504,7 @@ func (h *RelaysHandler) fetchOpenAPISpec(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "spec_url must be an absolute http(s) URL")
 		return
 	}
-	data, finalURL, status, err := fetchOpenAPISpecForCaller(ctx, specURL)
+	data, finalURL, status, err := fetchOpenAPISpecForCaller(ctx, specURL, h.config.MCPOpenAPIMaxSpecBytes())
 	if err != nil {
 		SendError(ctx, status, err.Error())
 		return
@@ -513,6 +554,9 @@ func parseRelayLogFilters(ctx *fasthttp.RequestCtx) (logstore.RelayLogFilters, e
 	}
 	// A value that does not parse is ignored, as /api/logs ignores one, rather than refusing the
 	// whole query. period is the exception (below).
+	if b, err := strconv.ParseBool(value("unpriced")); err == nil {
+		f.Unpriced = b
+	}
 	if b, err := strconv.ParseBool(value("billable")); err == nil {
 		f.Billable = &b
 	}
@@ -733,6 +777,9 @@ func (h *RelaysHandler) logLatencyHistogram(ctx *fasthttp.RequestCtx) {
 // /api/logs/histogram, and an explicit size (bucket_size, or bucket_size_seconds as the relay
 // histogram first named it) is validated the same way.
 func relayHistogramBucket(ctx *fasthttp.RequestCtx, filters logstore.RelayLogFilters) (int64, error) {
+	if err := setHistogramTimezone(ctx); err != nil {
+		return 0, err
+	}
 	raw := string(ctx.QueryArgs().Peek("bucket_size"))
 	if raw == "" {
 		raw = string(ctx.QueryArgs().Peek("bucket_size_seconds"))

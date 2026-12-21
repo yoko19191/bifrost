@@ -49,9 +49,11 @@ type AnthropicRequestBuildConfig struct {
 	// on Responses-API paths (the chat API doesn't carry ResponsesTool types).
 	ValidateTools bool
 
+	NativeStructuredOutput bool // send response formats as output_config.format where the provider otherwise gets the bf_so_* tool
+
 	// BetaHeaderOverrides / ProviderExtraHeaders feed into the body-side
 	// anthropic_beta injection when the provider's defaults set
-	// InjectBetaHeadersIntoBody = true (Vertex only). Both come from the
+	// InjectBetaHeadersIntoBody = true (Bedrock InvokeModel only). Both come from the
 	// caller's NetworkConfig at request time.
 	BetaHeaderOverrides  map[string]bool
 	ProviderExtraHeaders map[string]schemas.SecretVar
@@ -96,7 +98,7 @@ type AnthropicProviderRequestDefaults struct {
 	RemapToolVersions bool
 
 	// InjectBetaHeadersIntoBody serialises filtered beta headers into the JSON
-	// body as "anthropic_beta" (Vertex only — embeds in body, others use HTTP).
+	// body as "anthropic_beta" (Bedrock InvokeModel only; others use the HTTP header).
 	InjectBetaHeadersIntoBody bool
 
 	// InlineURLSources fetches URL-sourced images and documents and rewrites them
@@ -150,19 +152,23 @@ var AnthropicProviderRequestDefaultsMap = map[schemas.ModelProvider]AnthropicPro
 		// the native-Anthropic surface at parity.
 		InlineURLSources: true,
 	},
-	schemas.DeepSeek: {},
+	// Databricks Anthropic Messages API: the plain Anthropic body, model in body. Claude there has
+	// no URL fetcher either; a URL document answers "URL content sources are not yet supported
+	// for this model" (verified live).
+	schemas.Databricks: {InlineURLSources: true},
+	schemas.DeepSeek:   {},
 	// Vertex publisher endpoint: model + region in URL, anthropic_version
-	// required, beta headers in body (not HTTP), cache_control.scope stripped
-	// at marshal time, tool versions remapped.
+	// required, cache_control.scope stripped at marshal time, tool versions
+	// remapped. Betas go in the anthropic-beta header only: Vertex ignores the
+	// body field and rejects values it does not list (verified live 2026-11-11).
 	schemas.Vertex: {
-		DeleteModelField:          true,
-		DeleteRegionField:         true,
-		AddAnthropicVersion:       true,
-		AnthropicVersion:          "vertex-2023-10-16",
-		StripCacheControlScope:    true,
-		RemapToolVersions:         true,
-		InjectBetaHeadersIntoBody: true,
-		CachePrefixKeysLast:       true,
+		DeleteModelField:       true,
+		DeleteRegionField:      true,
+		AddAnthropicVersion:    true,
+		AnthropicVersion:       "vertex-2023-10-16",
+		StripCacheControlScope: true,
+		RemapToolVersions:      true,
+		CachePrefixKeysLast:    true,
 	},
 	// vLLM and SGLang serve /v1/messages without signing their thinking; the model
 	// needs its own unsigned reasoning back on the next turn.
@@ -316,9 +322,23 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -372,7 +392,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		}
 
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicResponsesRequest(ctx, request)
+		reqBody, convErr := toAnthropicResponsesRequest(ctx, request, cfg.NativeStructuredOutput)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
@@ -439,6 +459,10 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// body and the headers describing it decided from the same bytes on
 		// both paths.
 		restoreNativeAnthropicRequestSurface(ctx, reqBody, request.Params, cfg.Provider, capModel)
+		hoistPerMessageEffort(reqBody, request.Input, schemas.ResolveBaseProvider(ctx, request.Provider), capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 
@@ -462,6 +486,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 				if err != nil {
 					return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 				}
+				addBetaHeadersForMergedExtraParams(ctx, jsonBody, cfg.Provider, capModel)
 			}
 		}
 
@@ -677,9 +702,23 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -715,7 +754,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		}
 	} else {
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicChatRequest(ctx, request)
+		reqBody, convErr := toAnthropicChatRequest(ctx, request, cfg.NativeStructuredOutput)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
@@ -763,6 +802,9 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		// Anthropic model names, not Bifrost aliases.
 		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel)
 		applyDefaultEagerInputStreaming(reqBody, cfg.Provider, capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 
@@ -786,6 +828,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 				if err != nil {
 					return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 				}
+				addBetaHeadersForMergedExtraParams(ctx, jsonBody, cfg.Provider, capModel)
 			}
 		}
 
@@ -994,4 +1037,20 @@ func moveCachePrefixKeysLast(body []byte) []byte {
 		}
 	}
 	return append(out, '}')
+}
+
+// addBetaHeadersForMergedExtraParams re-derives beta headers from the body after the
+// ExtraParams passthrough merge. The typed derivation runs before the merge, so a field
+// that only arrives through the merge (thinking.block_binding, for one) would otherwise
+// reach the wire without the beta it needs. It goes through the raw-body probe, which
+// scans messages for signals instead of decoding them, with model set to the canonical
+// name so capability gates match it rather than a Bifrost alias. Derivation dedupes by
+// prefix, so headers already added are not repeated. Only reached when passthrough is on
+// and there are extra params to merge.
+func addBetaHeadersForMergedExtraParams(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider, capModel string) {
+	probeBody, err := providerUtils.SetJSONField(jsonBody, "model", capModel)
+	if err != nil {
+		return
+	}
+	_ = AddMissingBetaHeadersToContextFromRawBody(ctx, probeBody, provider)
 }

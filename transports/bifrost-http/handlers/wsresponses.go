@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/maxim"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
@@ -130,8 +133,11 @@ type sessionHeaders struct {
 	virtualKey    string
 	apiKey        string
 	googAPIKey    string
+	xiAPIKey      string
 	baggage       string
 	headers       map[string][]string
+	query         map[string]string // lowercased query params of the upgrade request
+	clientIP      string            // forwarded client IP, else the TCP peer; stored only when capture_client_ip is on
 }
 
 // captureSessionHeaders copies all request headers for use after the setup request ends.
@@ -141,6 +147,7 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 		virtualKey:    string(ctx.Request.Header.Peek("x-bf-vk")),
 		apiKey:        string(ctx.Request.Header.Peek("x-api-key")),
 		googAPIKey:    string(ctx.Request.Header.Peek("x-goog-api-key")),
+		xiAPIKey:      string(ctx.Request.Header.Peek("xi-api-key")),
 		baggage:       string(ctx.Request.Header.Peek("baggage")),
 		headers:       make(map[string][]string),
 	}
@@ -148,6 +155,18 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 	for key, value := range ctx.Request.Header.All() {
 		k := strings.ToLower(string(key))
 		capturedHeaders.headers[k] = append(capturedHeaders.headers[k], string(value))
+	}
+	if queryArgs := ctx.Request.URI().QueryArgs(); queryArgs.Len() > 0 {
+		capturedHeaders.query = make(map[string]string, queryArgs.Len())
+		for key, value := range queryArgs.All() {
+			capturedHeaders.query[strings.ToLower(string(key))] = string(value)
+		}
+	}
+	// Same order as ConvertToBifrostContext: the forwarding headers first, then the TCP peer.
+	if clientIP := lib.ClientForwardedIP(ctx); clientIP != "" {
+		capturedHeaders.clientIP = clientIP
+	} else if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
+		capturedHeaders.clientIP = ip.String()
 	}
 	return capturedHeaders
 }
@@ -323,10 +342,11 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		proxyConfig = providerCfg.ProxyConfig
 	}
 
-	// Validate the pinned upstream matches the current request's provider/key.
+	// Validate the pinned upstream matches the current request's provider, key and endpoint: a
+	// connection dialed before a base URL change still points at the old host.
 	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx)
 	if upstream != nil && !upstream.IsClosed() &&
-		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || hasForwardedHeaders) {
+		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || upstream.Endpoint() != wsURL || hasForwardedHeaders) {
 		h.pool.Discard(upstream)
 		session.SetUpstream(nil)
 		upstream = nil
@@ -375,6 +395,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		ResponsesRequest: req,
 	}
 
+	// The upstream was dialed to wsURL, which wsProvider built.
+	recordUpstreamProcessingRegion(ctx, wsProvider)
 	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
 	if preErr != nil {
 		writeWSBifrostError(session, preErr)
@@ -529,7 +551,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			var terminalErr *schemas.BifrostError
 			if isTerminal {
 				terminalErr = buildWSTurnSpanError(streamResp)
-				endLLMSpan(buildWSTurnSpanResponse(streamResp, req), terminalErr)
+				region, _ := schemas.ProcessingRegionFromContext(ctx)
+				endLLMSpan(buildWSTurnSpanResponse(streamResp, req, region), terminalErr)
 			}
 
 			_, postErr := hooks.PostHookRunner(ctx, resp, terminalErr)
@@ -667,13 +690,17 @@ func parseUpstreamWSEvent(data []byte, provider schemas.ModelProvider, model str
 // usage/model/cost attributes from a terminal upstream event. The response.completed
 // event carries the final usage on streamResp.Response. Returns nil if the terminal
 // event has no response payload, in which case the span keeps only its request attributes.
-func buildWSTurnSpanResponse(streamResp *schemas.BifrostResponsesStreamResponse, req *schemas.BifrostResponsesRequest) *schemas.BifrostResponse {
+// region is the processing region of the upstream connection the turn was sent to.
+func buildWSTurnSpanResponse(streamResp *schemas.BifrostResponsesStreamResponse, req *schemas.BifrostResponsesRequest, region schemas.ProcessingRegion) *schemas.BifrostResponse {
 	if streamResp == nil || streamResp.Response == nil {
 		return nil
 	}
 	resp := &schemas.BifrostResponse{ResponsesResponse: streamResp.Response}
 	// Populate ExtraFields so cost calculation and alias resolution have provider/model.
 	resp.PopulateExtraFields(schemas.WebSocketResponsesRequest, req.Provider, req.Model, req.Model)
+	// The span is ended before the post-hooks stamp the turn's region, and it is priced from this
+	// response alone, so it carries the region of the upstream connection itself.
+	resp.ApplyProcessingRegion(region)
 	return resp
 }
 
@@ -822,6 +849,9 @@ func (h *WSResponsesHandler) convertEventToRequest(event *schemas.WebSocketRespo
 			params.Text = &text
 		}
 	}
+	if event.AccessPrograms != nil {
+		params.AccessPrograms = event.AccessPrograms
+	}
 	if event.Metadata != nil {
 		var metadata map[string]any
 		if err := sonic.Unmarshal(event.Metadata, &metadata); err == nil {
@@ -855,7 +885,16 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			}
 		}
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+		// Session stickiness: x-bf-session-id, else the harness's own session header, the same
+		// resolver ConvertToBifrostContext uses.
+		if sessionID := lib.ResolveSessionIDFromHeaders(requestHeaders); sessionID != "" {
+			ctx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
+		}
 	}
+	if len(setupHeaders.query) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyRequestQuery, setupHeaders.query)
+	}
+	schemas.ExtractAndSetUserAgentFromHeaders(setupHeaders.headers, ctx)
 
 	if sessionID := lib.ParseSessionIDFromBaggage(setupHeaders.baggage); sessionID != "" {
 		ctx.SetValue(schemas.BifrostContextKeyParentRequestID, sessionID)
@@ -865,23 +904,23 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, setupHeaders.virtualKey)
 	}
 
-	// Handle Bearer token with sk-bf- prefix (virtual key via Authorization header)
-	if setupHeaders.authorization != "" {
-		if strings.HasPrefix(setupHeaders.authorization, "Bearer ") {
-			token := strings.TrimPrefix(setupHeaders.authorization, "Bearer ")
-			if strings.HasPrefix(token, "sk-bf-") {
-				ctx.SetValue(schemas.BifrostContextKeyVirtualKey, token)
-			}
+	// Virtual key via Authorization: Bearer or a provider key header, matched case-insensitively
+	// like ConvertToBifrostContext.
+	if len(setupHeaders.authorization) > len("bearer ") && strings.EqualFold(setupHeaders.authorization[:len("bearer ")], "bearer ") {
+		token := strings.TrimSpace(setupHeaders.authorization[len("bearer "):])
+		if isVirtualKeyValue(token) {
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, token)
 		}
 	}
-	if setupHeaders.apiKey != "" {
-		if strings.HasPrefix(setupHeaders.apiKey, "sk-bf-") {
-			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, setupHeaders.apiKey)
-		}
-	}
-	if setupHeaders.googAPIKey != "" {
-		if strings.HasPrefix(setupHeaders.googAPIKey, "sk-bf-") {
-			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, setupHeaders.googAPIKey)
+	for _, value := range []string{
+		setupHeaders.apiKey,
+		setupHeaders.googAPIKey,
+		setupHeaders.xiAPIKey,
+		lastHeaderValue(setupHeaders.headers, "api-key"),
+		lastHeaderValue(setupHeaders.headers, "ocp-apim-subscription-key"),
+	} {
+		if isVirtualKeyValue(value) {
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, value)
 		}
 	}
 	// The caller's own provider key, under the same gate as on HTTP, set before the identity
@@ -902,15 +941,69 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 	matcher := (*lib.HeaderMatcher)(nil)
 	if handlerStore != nil {
 		matcher = handlerStore.GetHeaderMatcher()
+		// Same gate as ConvertToBifrostContext: without it the logging plugin ignores the
+		// per-request storage headers below on every turn of the session.
+		ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestStorageOverride, handlerStore.ShouldAllowPerRequestStorageOverride())
+		ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, handlerStore.ShouldAllowPerRequestRawOverride())
+		if handlerStore.ShouldCaptureClientIP() && setupHeaders.clientIP != "" {
+			ctx.SetValue(schemas.BifrostContextKeyClientIP, setupHeaders.clientIP)
+		}
 	}
 	extraHeaders := make(map[string][]string)
+	dimensions := make(map[string]string)
+	maximTags := make(map[string]string)
 	for k, values := range setupHeaders.headers {
 		for _, v := range values {
 			switch {
 			case k == "x-bf-vk":
 				// Already handled above
 			case k == "x-bf-api-key":
-				ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, v)
+				if keyName := strings.TrimSpace(v); keyName != "" {
+					ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, keyName)
+				}
+			case k == "x-bf-api-key-id":
+				if keyID := strings.TrimSpace(v); keyID != "" {
+					ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
+				}
+			case k == "x-bf-send-back-raw-request":
+				if b, err := strconv.ParseBool(v); err == nil {
+					ctx.SetValue(schemas.BifrostContextKeySendBackRawRequest, b)
+				}
+			case k == "x-bf-send-back-raw-response":
+				if b, err := strconv.ParseBool(v); err == nil {
+					ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, b)
+				}
+			case k == "x-bf-session-ttl":
+				if ttl := lib.ParseSessionTTL(v); ttl > 0 {
+					ctx.SetValue(schemas.BifrostContextKeySessionTTL, ttl)
+				}
+			case k == "x-bf-session-affinity":
+				switch strings.ToLower(strings.TrimSpace(v)) {
+				case "on", "true", "1":
+					ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+				case "off", "false", "0":
+					ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+				}
+			case strings.HasPrefix(k, "x-bf-dim-"):
+				if name := strings.TrimPrefix(k, "x-bf-dim-"); name != "" && name != "path" && name != "method" {
+					dimensions[name] = v
+				}
+			case strings.HasPrefix(k, "x-bf-maxim-"):
+				switch name := strings.TrimPrefix(k, "x-bf-maxim-"); name {
+				case string(maxim.GenerationIDKey), string(maxim.TraceIDKey), string(maxim.SessionIDKey),
+					string(maxim.TraceNameKey), string(maxim.GenerationNameKey), string(maxim.LogRepoIDKey):
+					ctx.SetValue(schemas.BifrostContextKey(name), v)
+				default:
+					maximTags[name] = v
+				}
+			case k == "x-bf-disable-content-logging":
+				if b, err := strconv.ParseBool(v); err == nil {
+					ctx.SetValue(schemas.BifrostContextKeyDisableContentLogging, b)
+				}
+			case k == "x-bf-store-raw-request-response":
+				if b, err := strconv.ParseBool(v); err == nil {
+					ctx.SetValue(schemas.BifrostContextKeyStoreRawRequestResponse, b)
+				}
 			case strings.HasPrefix(k, "x-bf-eh-"):
 				addForwardedHeader(extraHeaders, matcher, strings.TrimPrefix(k, "x-bf-eh-"), v)
 			case matcher != nil && matcher.HasAllowlist() && matcher.MatchesAllow(k):
@@ -923,8 +1016,27 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 	if len(extraHeaders) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, extraHeaders)
 	}
+	if len(dimensions) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyDimensions, dimensions)
+	}
+	if len(maximTags) > 0 {
+		ctx.SetValue(schemas.BifrostContextKey(maxim.TagsKey), maximTags)
+	}
 
 	return ctx, cancel
+}
+
+// isVirtualKeyValue reports whether a credential header value is a Bifrost virtual key.
+func isVirtualKeyValue(value string) bool {
+	return strings.HasPrefix(strings.ToLower(value), governance.VirtualKeyPrefix)
+}
+
+// lastHeaderValue returns the last value of a lowercased captured header, or "".
+func lastHeaderValue(headers map[string][]string, name string) string {
+	if values := headers[name]; len(values) > 0 {
+		return values[len(values)-1]
+	}
+	return ""
 }
 
 func addForwardedHeader(extraHeaders map[string][]string, matcher *lib.HeaderMatcher, name string, value string) {
@@ -945,7 +1057,7 @@ func isSecurityDeniedExtraHeader(name string) bool {
 	}
 	switch name {
 	case "authorization", "proxy-authorization", "cookie", "host", "content-length", "connection", "transfer-encoding",
-		"upgrade", "origin", "x-api-key", "x-goog-api-key", "x-bf-api-key", "x-bf-api-key-id", "x-bf-vk":
+		"upgrade", "origin", "x-api-key", "x-goog-api-key", "xi-api-key", "x-bf-api-key", "x-bf-api-key-id", "x-bf-vk":
 		return true
 	default:
 		return false
@@ -1039,23 +1151,33 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 // writeWSError sends a JSON error event to a WebSocket write target.
 // Accepts either a raw *ws.Conn (pre-session) or a *bfws.Session (mutex-protected).
 func writeWSError(w wsWriter, status int, code, message string) {
-	event := schemas.WebSocketErrorEvent{
-		Type:   schemas.WSEventError,
-		Status: status,
-		Error: &schemas.WebSocketErrorBody{
-			Code:    code,
-			Message: message,
-		},
-	}
-	data, err := sonic.Marshal(event)
+	data, err := wsErrorEvent(status, code, message)
 	if err != nil {
 		return
 	}
 	w.WriteMessage(ws.TextMessage, data)
 }
 
+// wsErrorEvent encodes the JSON error event writeWSError sends.
+func wsErrorEvent(status int, code, message string) ([]byte, error) {
+	return sonic.Marshal(schemas.WebSocketErrorEvent{
+		Type:   schemas.WSEventError,
+		Status: status,
+		Error: &schemas.WebSocketErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
 // writeWSBifrostError converts a BifrostError to a WS error event.
 func writeWSBifrostError(w wsWriter, bifrostErr *schemas.BifrostError) {
+	status, code, msg := wsBifrostErrorFields(bifrostErr)
+	writeWSError(w, status, code, msg)
+}
+
+// wsBifrostErrorFields is the status, code and message a BifrostError is sent as on a WS error event.
+func wsBifrostErrorFields(bifrostErr *schemas.BifrostError) (int, string, string) {
 	status := 500
 	if bifrostErr.StatusCode != nil && *bifrostErr.StatusCode > 0 {
 		status = *bifrostErr.StatusCode
@@ -1072,7 +1194,7 @@ func writeWSBifrostError(w wsWriter, bifrostErr *schemas.BifrostError) {
 			msg = bifrostErr.Error.Message
 		}
 	}
-	writeWSError(w, status, code, msg)
+	return status, code, msg
 }
 
 // wsResponsesKnownFields lists the fields explicitly handled by WebSocketResponsesEvent.
@@ -1093,6 +1215,7 @@ var wsResponsesKnownFields = map[string]bool{
 	"metadata":             true,
 	"text":                 true,
 	"truncation":           true,
+	"access_programs":      true,
 }
 
 // rewriteUpstreamEvent modifies the raw JSON event for upstream consumption:
@@ -1155,4 +1278,12 @@ type simpleError struct {
 
 func (e *simpleError) Error() string {
 	return e.msg
+}
+
+// recordUpstreamProcessingRegion records on ctx the processing region of the upstream connection a
+// WebSocket or realtime turn is sent to, read from the provider instance that built the URL the
+// connection was dialed to. Turns are priced for that region even if the provider's configuration
+// changes while the connection stays open.
+func recordUpstreamProcessingRegion(ctx *schemas.BifrostContext, provider any) {
+	ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, schemas.ProviderProcessingRegion(provider))
 }

@@ -69,6 +69,43 @@ func TestGenerateMCPClientHash_EndpointSlug(t *testing.T) {
 	assert.Equal(t, hash("my-slug"), hash("My Slug"), "spellings of the same slug must hash the same")
 }
 
+// TestGenerateMCPClientHash_ClientCredentials: a declared or edited
+// client_credentials block drifts the hash, so a config.json edit reconciles.
+func TestGenerateMCPClientHash_ClientCredentials(t *testing.T) {
+	hash := func(cc *schemas.MCPClientCredentialsConfig) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "client_credentials", ClientCredentials: cc})
+		require.NoError(t, err)
+		return h
+	}
+	cc := func(secret string) *schemas.MCPClientCredentialsConfig {
+		return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar(secret)}
+	}
+	assert.NotEqual(t, hash(nil), hash(cc("a")), "declaring the block must drift the hash")
+	assert.NotEqual(t, hash(cc("a")), hash(cc("b")), "a rotated secret must drift the hash")
+	assert.Equal(t, hash(cc("a")), hash(cc("a")))
+}
+
+// TestGenerateMCPClientHash_AWSSigV4: a declared or edited aws_sigv4 block drifts
+// the hash, so a config.json edit reconciles.
+func TestGenerateMCPClientHash_AWSSigV4(t *testing.T) {
+	hash := func(cfg *schemas.MCPAWSSigV4Config) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "aws_sigv4", AWSSigV4: cfg})
+		require.NoError(t, err)
+		return h
+	}
+	sigv4 := func(region, role string) *schemas.MCPAWSSigV4Config {
+		cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+		if role != "" {
+			cfg.RoleARN = schemas.NewSecretVar(role)
+		}
+		return cfg
+	}
+	assert.NotEqual(t, hash(nil), hash(sigv4("us-east-1", "")), "declaring the block must drift the hash")
+	assert.NotEqual(t, hash(sigv4("us-east-1", "")), hash(sigv4("us-west-2", "")), "a new region must drift the hash")
+	assert.NotEqual(t, hash(sigv4("us-east-1", "")), hash(sigv4("us-east-1", "arn:aws:iam::123456789012:role/r")), "a new role must drift the hash")
+	assert.Equal(t, hash(sigv4("us-east-1", "")), hash(sigv4("us-east-1", "")))
+}
+
 // TestGenerateKeyHash_OAuthKeyConfigIsOrderIndependent pins that an unchanged OAuth key hashes
 // the same on every call. extra_params is a map; an encoder that walks it in iteration order
 // makes the hash differ between restarts, and reconcileProviderKeys then treats the stored key
@@ -531,6 +568,30 @@ func TestGenerateMCPClientHash_MaxProtocolVersion(t *testing.T) {
 	assert.NotEqual(t, hash(schemas.MCPProtocolVersion20250618), hash(schemas.MCPMaxProtocolVersionAuto))
 }
 
+// TestGenerateMCPClientHash_Description: an unset description leaves stored hashes as they were,
+// a declared one drifts the hash so a config.json edit is synced.
+func TestGenerateMCPClientHash_Description(t *testing.T) {
+	hash := func(description string) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers", Description: description})
+		require.NoError(t, err)
+		return h
+	}
+	before, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers"})
+	require.NoError(t, err)
+	assert.Equal(t, before, hash(""), "an unset description must not move existing stored hashes")
+	assert.NotEqual(t, before, hash("Dashboards and alerts"), "setting a description must drift the hash")
+	assert.NotEqual(t, hash("Dashboards and alerts"), hash("Prometheus queries"), "editing a description must drift the hash")
+
+	// A description that ends in the text a later flag writes must not hash as that flag being on.
+	flagged := func(description string, codeMode bool, perUser *bool) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers", Description: description, IsCodeModeClient: codeMode, PerUserDiscovery: perUser})
+		require.NoError(t, err)
+		return h
+	}
+	assert.NotEqual(t, flagged("x", true, nil), flagged("xis_code_mode_client:true", false, nil), "is_code_mode_client")
+	assert.NotEqual(t, flagged("x", false, schemas.Ptr(true)), flagged("xper_user_discovery:true", false, nil), "per_user_discovery")
+}
+
 // Unset allow-lists leave the hash as it was; [] and a list each drift it, so editing them in
 // config.json is reconciled.
 func TestGenerateMCPClientHash_ExposeLists(t *testing.T) {
@@ -572,4 +633,68 @@ func TestGenerateMCPClientHash_PerUserDiscovery(t *testing.T) {
 
 	assert.Equal(t, unsetHash, offHash, "an omitted per_user_discovery must hash like false")
 	assert.NotEqual(t, offHash, onHash, "flipping per_user_discovery must drift the hash")
+}
+
+// TestGenerateMCPClientHash_LastUserCredential: an inherited last_user_credential
+// leaves the hash as it was, and each override drifts it.
+func TestGenerateMCPClientHash_LastUserCredential(t *testing.T) {
+	hash := func(mode schemas.MCPLastUserCredential) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth", LastUserCredential: mode})
+		require.NoError(t, err)
+		return h
+	}
+	base, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth"})
+	require.NoError(t, err)
+	assert.Equal(t, base, hash(schemas.MCPLastUserCredentialInherit), "inherit must not change an existing hash")
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialEnabled))
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialDisabled))
+	assert.NotEqual(t, hash(schemas.MCPLastUserCredentialEnabled), hash(schemas.MCPLastUserCredentialDisabled))
+}
+
+// TestGenerateMCPClientHash_CodeMode: is_code_mode_client false and an inherited server_type_on_slug leave
+// stored hashes as they were; turning code mode on, or overriding it on the slug, drifts the hash so a
+// config.json edit is synced.
+func TestGenerateMCPClientHash_CodeMode(t *testing.T) {
+	hash := func(codeMode bool, slug schemas.MCPServerTypeOnSlug) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers", IsCodeModeClient: codeMode, ServerTypeOnSlug: slug})
+		require.NoError(t, err)
+		return h
+	}
+	before, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers"})
+	require.NoError(t, err)
+
+	inherit, enabled, disabled := schemas.MCPServerTypeOnSlugInherit, schemas.MCPServerTypeOnSlugEnabled, schemas.MCPServerTypeOnSlugDisabled
+	assert.Equal(t, before, hash(false, inherit), "code mode off and inherited must not move existing stored hashes")
+	assert.NotEqual(t, before, hash(true, inherit), "turning is_code_mode_client on must drift the hash")
+	assert.NotEqual(t, before, hash(false, enabled), "an enabled override must drift the hash")
+	assert.NotEqual(t, before, hash(false, disabled), "a disabled override must drift the hash")
+	assert.NotEqual(t, hash(false, enabled), hash(false, disabled), "enabled and disabled hash apart")
+	assert.NotEqual(t, hash(true, inherit), hash(false, enabled), "code mode everywhere and only on the slug hash apart")
+}
+
+// TestMCPClientHashMatchesLegacyCodeMode: a hash stored before is_code_mode_client was hashed is recognised
+// for the same code-mode client, and for nothing else, so a real config.json edit is never mistaken for it.
+func TestMCPClientHashMatchesLegacyCodeMode(t *testing.T) {
+	row := tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers", IsCodeModeClient: true, ToolsToExecute: []string{"*"}}
+	legacyRow := row
+	legacyRow.IsCodeModeClient = false
+	legacy, err := GenerateMCPClientHash(legacyRow)
+	require.NoError(t, err)
+	current, err := GenerateMCPClientHash(row)
+	require.NoError(t, err)
+	require.NotEqual(t, legacy, current, "fixture check: the formula changed for this client")
+
+	match := func(m tables.TableMCPClient, stored string, storedCodeMode bool) bool {
+		ok, err := MCPClientHashMatchesLegacyCodeMode(m, stored, storedCodeMode)
+		require.NoError(t, err)
+		return ok
+	}
+	assert.True(t, match(row, legacy, true), "the same code-mode client under the old formula")
+	assert.False(t, match(row, current, true), "a current hash is not a legacy one")
+	assert.False(t, match(row, "", true), "no stored hash")
+	assert.False(t, match(legacyRow, legacy, false), "a client without code mode hashes the same under both formulas")
+	assert.False(t, match(row, legacy, false), "config.json turning code mode on for a stored client without it is a file edit")
+	edited := row
+	edited.ToolsToExecute = []string{"echo"}
+	assert.False(t, match(edited, legacy, true), "a real config.json edit is not a legacy hash")
 }

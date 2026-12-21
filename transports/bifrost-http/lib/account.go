@@ -109,6 +109,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	providerConfig.SendBackRawResponse = config.SendBackRawResponse
 	providerConfig.StoreRawRequestResponse = config.StoreRawRequestResponse
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
+	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
 		providerConfig.CustomProviderConfig = config.CustomProviderConfig
 	}
@@ -123,6 +124,9 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	}
 	if config.Passthrough != nil {
 		providerConfig.Passthrough = config.Passthrough
+	}
+	if config.OnClientDisconnect != nil {
+		providerConfig.OnClientDisconnect = config.OnClientDisconnect
 	}
 	return providerConfig, nil
 }

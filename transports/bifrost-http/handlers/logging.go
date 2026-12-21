@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -34,9 +35,11 @@ import (
 type LoggingHandler struct {
 	logManager                     logging.LogManager
 	redactedKeysManager            RedactedKeysManager
+	userAgentMappingReloader       UserAgentMappingReloader // optional; nil skips the matcher reload after a mapping write
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
+	logContentAccessChecker        LogContentAccessChecker
 
 	// filterDataCache memoizes /api/logs/filterdata response bodies. Filter
 	// dropdowns don't need request-fresh data and the underlying matview-backed
@@ -54,6 +57,9 @@ type LoggingHandler struct {
 	// topics lists Warp's topics for the topics filter dimension. Nil until
 	// SetTopicLister wires it, in which case the dimension is empty.
 	topics warp.TopicLister
+	// logSearch serves GET /api/logs/search. Nil until SetLogSearch wires it,
+	// in which case the route answers 503.
+	logSearch LogSearcher
 }
 
 // SetTopicLister wires the Warp topic reader the topics filter dimension
@@ -104,6 +110,16 @@ func topicFilterData(ctx context.Context, topics warp.TopicLister, limit int, qu
 type SidekiqJobStore interface {
 	GetSidekiqJob(ctx context.Context, id string) (*tables.TableSidekiqJob, error)
 	GetInFlightSidekiqJobByKind(ctx context.Context, kind string) (*tables.TableSidekiqJob, error)
+}
+
+// LogSearcher is semantic log search, which Warp's log index provides.
+type LogSearcher interface {
+	SearchLogs(ctx context.Context, queries []string, filters *logstore.SearchFilters, limit int) (warp.SemanticSearchResult, error)
+}
+
+// SetLogSearch wires the semantic search GET /api/logs/search serves.
+func (h *LoggingHandler) SetLogSearch(search LogSearcher) {
+	h.logSearch = search
 }
 
 // SetSidekiqBackend wires the sidekiq runner and job store, and registers the
@@ -404,11 +420,27 @@ type MCPLogRedactionMappingResolver interface {
 }
 
 // NewLoggingHandler creates a new logging handler instance
-func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager RedactedKeysManager, config *lib.Config) *LoggingHandler {
+func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager RedactedKeysManager, userAgentMappingReloader UserAgentMappingReloader, config *lib.Config) *LoggingHandler {
 	return &LoggingHandler{
-		logManager:          logManager,
-		redactedKeysManager: redactedKeysManager,
-		config:              config,
+		logManager:               logManager,
+		redactedKeysManager:      redactedKeysManager,
+		userAgentMappingReloader: userAgentMappingReloader,
+		config:                   config,
+	}
+}
+
+// UserAgentMappingReloader refreshes the custom User-Agent matcher after a mapping write.
+type UserAgentMappingReloader interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// reloadUserAgentMappings logs a failed reload instead of failing a write that already committed.
+func (h *LoggingHandler) reloadUserAgentMappings(ctx context.Context) {
+	if h.userAgentMappingReloader == nil {
+		return
+	}
+	if err := h.userAgentMappingReloader.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
+		logger.Warn("user agent mapping saved but matcher reload failed: %v", err)
 	}
 }
 
@@ -433,47 +465,51 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 // RegisterRoutes registers all logging-related routes
 func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	// LLM Log retrieval with filtering, search, and pagination
-	r.GET("/api/logs", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogs), middlewares...))
+	r.GET("/api/logs", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogs)), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}/summary", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionSummaryByID), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionByID), middlewares...))
 	r.GET("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.listUserAgentMappings, middlewares...))
 	r.POST("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.createUserAgentMapping, middlewares...))
 	r.PUT("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.updateUserAgentMapping, middlewares...))
 	r.DELETE("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.deleteUserAgentMapping, middlewares...))
+	r.GET("/api/logs/app-icons", lib.ChainMiddlewares(h.listAppIcons, middlewares...))
 	r.GET("/api/logs/{id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogByID), middlewares...))
-	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsStats), middlewares...))
-	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsModelHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram), middlewares...))
+	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withContentSearchGate(h.requireContentAccess(h.withHiddenRequestTypes(h.searchLogs))), middlewares...))
+	r.GET("/api/logs/{id}/trace", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogTrace), middlewares...))
+	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsStats)), middlewares...))
+	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsModelHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram)), middlewares...))
 	r.GET("/api/logs/dropped", lib.ChainMiddlewares(h.getDroppedRequests, middlewares...))
 	r.GET("/api/logs/filterdata", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getAvailableFilterData), middlewares...))
-	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getModelRankings), middlewares...))
-	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDimensionRankings), middlewares...))
-	// Consolidated, public-facing dashboard payload (all of the above in one call)
-	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDashboard), middlewares...))
+	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getModelRankings)), middlewares...))
+	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getDimensionRankings)), middlewares...))
+	// Consolidated, public-facing dashboard payload (all of the above in one call). Its content_search
+	// filters the MCP sections too, so it needs both content permissions.
+	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withContentSearchGate(h.withMCPContentSearchGate(h.withHiddenRequestTypes(h.getDashboard))), middlewares...))
 	r.DELETE("/api/logs", lib.ChainMiddlewares(h.deleteLogs, middlewares...))
 	r.POST("/api/logs/recalculate-cost", lib.ChainMiddlewares(h.recalculateLogCosts, middlewares...))
 	r.GET("/api/logs/recalculate-cost/status", lib.ChainMiddlewares(h.getRecalculateCostStatus, middlewares...))
 	r.POST("/api/logs/recalculate-cost/cancel", lib.ChainMiddlewares(h.cancelRecalculateCost, middlewares...))
 
 	// MCP Tool Log retrieval with filtering, search, and pagination
-	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.getMCPLogs, middlewares...))
-	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.getMCPLogsStats, middlewares...))
+	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogs), middlewares...))
+	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogsStats), middlewares...))
 	r.GET("/api/mcp-logs/filterdata", lib.ChainMiddlewares(h.getMCPLogsFilterData, middlewares...))
-	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.getMCPHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.getMCPCostHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.getMCPLatencyHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.getMCPTopTools, middlewares...))
+	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPCostHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLatencyHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPTopTools), middlewares...))
 	r.GET("/api/mcp-logs/{id}", lib.ChainMiddlewares(h.getMCPLogByID, middlewares...))
 	r.DELETE("/api/mcp-logs", lib.ChainMiddlewares(h.deleteMCPLogs, middlewares...))
 }
@@ -486,6 +522,39 @@ func (h *LoggingHandler) listUserAgentMappings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	SendJSON(ctx, map[string]any{"mappings": mappings})
+}
+
+// AppIcon is a custom app logo, without the mapping pattern that produced the label.
+type AppIcon struct {
+	App      string `json:"app"`
+	Logo     []byte `json:"logo"`
+	LogoMime string `json:"logo_mime"`
+}
+
+// listAppIcons returns the uploaded logo for each custom app label, first mapping wins.
+func (h *LoggingHandler) listAppIcons(ctx *fasthttp.RequestCtx) {
+	mappings, err := h.logManager.ListUserAgentMappings(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to list app icons: %v", err))
+		return
+	}
+	SendJSON(ctx, map[string]any{"icons": appIconsFromMappings(mappings)})
+}
+
+func appIconsFromMappings(mappings []logstore.UserAgentMapping) []AppIcon {
+	icons := make([]AppIcon, 0, len(mappings))
+	seen := make(map[string]struct{}, len(mappings))
+	for _, m := range mappings {
+		if m.App == "" || len(m.Logo) == 0 || m.LogoMime == nil || *m.LogoMime == "" {
+			continue
+		}
+		if _, ok := seen[m.App]; ok {
+			continue
+		}
+		seen[m.App] = struct{}{}
+		icons = append(icons, AppIcon{App: m.App, Logo: m.Logo, LogoMime: *m.LogoMime})
+	}
+	return icons
 }
 
 // createUserAgentMapping validates and creates a client identification mapping.
@@ -504,6 +573,7 @@ func (h *LoggingHandler) createUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to create user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if created != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.created", "user_agent_mapping", created.ID, created.App, nil, auditUserAgentMapping(created))
 	}
@@ -536,6 +606,7 @@ func (h *LoggingHandler) updateUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if updated != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.updated", "user_agent_mapping", id, updated.App, auditUserAgentMapping(before), auditUserAgentMapping(updated))
 	}
@@ -558,6 +629,7 @@ func (h *LoggingHandler) deleteUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	targetName := id
 	if before != nil && before.App != "" {
 		targetName = before.App
@@ -695,6 +767,11 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 		}
 		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
 			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
+		}
+	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
 		}
 	}
 
@@ -841,10 +918,15 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -965,8 +1047,239 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 		}
 	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
+}
+
+// logSearchTimeout bounds one semantic search: its embedding requests and
+// vector searches.
+const logSearchTimeout = time.Minute
+
+// searchLogs finds logged conversations by meaning. Each query parameter is one
+// phrasing; a log scores by its best match across them. The other parameters
+// are the log filters the stats and histogram routes take, plus limit. Matches
+// are reloaded through the log store, so the caller's access scope applies.
+func (h *LoggingHandler) searchLogs(ctx *fasthttp.RequestCtx) {
+	// The request is checked whole before availability and before any search,
+	// so a bad one is a 400 whether or not Warp is on, and never pays for an
+	// embedding.
+	filters, ok := parseLogSearchFilters(ctx)
+	if !ok {
+		return
+	}
+	// Counted as sent, before de-duplication, as the spec's maxItems is: a
+	// repeated phrasing still counts, and an oversized request is never copied.
+	raw := ctx.QueryArgs().PeekMulti("query")
+	if len(raw) > warp.MaxSemanticQueries {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%d queries given; at most %d are accepted", len(raw), warp.MaxSemanticQueries))
+		return
+	}
+	queries := make([]string, 0, len(raw))
+	for _, value := range raw {
+		queries = append(queries, string(value))
+	}
+	if err := warp.ValidateLogSearch(queries, filters); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	limit := 0
+	if raw := string(ctx.QueryArgs().Peek("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > warp.MaxLogRows {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("limit must be between 1 and %d", warp.MaxLogRows))
+			return
+		}
+		limit = parsed
+	}
+	if h.logSearch == nil {
+		SendError(ctx, fasthttp.StatusServiceUnavailable, logSearchUnavailableMsg)
+		return
+	}
+	searchCtx, cancel := RequestWorkContext(ctx, logSearchTimeout)
+	defer cancel()
+	result, err := h.logSearch.SearchLogs(searchCtx, queries, filters, limit)
+	switch {
+	case errors.Is(err, warp.ErrInvalidSearchQuery):
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+	case errors.Is(err, warp.ErrUnavailable), errors.Is(err, warp.ErrNoVectorStore):
+		SendError(ctx, fasthttp.StatusServiceUnavailable, logSearchUnavailableMsg)
+	case err != nil:
+		// The cause can name embedding providers and vector store hosts, so it is
+		// logged here and the caller gets a fixed message.
+		logger.Warn("semantic log search failed: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "semantic log search failed")
+	default:
+		SendJSON(ctx, result)
+	}
+}
+
+const logSearchUnavailableMsg = "semantic log search needs Warp enabled, with an embedding model and its log index set up"
+
+// logSearchStrictParams are the values parseHistogramFilters drops when they do
+// not parse. Dropped, a bound silently widens a search, so the search route
+// refuses them instead.
+var logSearchStrictParams = []struct {
+	name  string
+	parse func(string) error
+}{
+	{"start_time", func(v string) error { _, err := time.Parse(time.RFC3339Nano, v); return err }},
+	{"end_time", func(v string) error { _, err := time.Parse(time.RFC3339Nano, v); return err }},
+	{"min_latency", parseLogSearchBound},
+	{"max_latency", parseLogSearchBound},
+	{"min_cost", parseLogSearchBound},
+	{"max_cost", parseLogSearchBound},
+	{"min_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
+	{"max_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
+	{"missing_cost_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
+	{"safeguard_classifier_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
+	// ResolvePeriod returns a nil start only for a period it does not recognise; an
+	// unknown timezone falls back to UTC instead, so it is not checked here.
+	{"period", func(v string) error {
+		if start, _ := ResolvePeriod(v, ""); start == nil {
+			return errors.New("unrecognised period")
+		}
+		return nil
+	}},
+}
+
+// parseLogSearchBound accepts a latency or cost bound: any number, including
+// +Inf and -Inf, but not NaN, which ParseFloat accepts and which no row
+// compares against, so it would turn the bound into a filter matching nothing.
+func parseLogSearchBound(v string) error {
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(f) {
+		return errors.New("not a number")
+	}
+	return nil
+}
+
+// logSearchParams are the query parameters the search route reads: its own
+// (query, limit), every key parseHistogramFilters reads, and the flags
+// parseLogSearchFilters reads to refuse. metadata_<key> filters are matched by
+// prefix. Anything else is refused: a filter the route does not read would be
+// silently dropped and widen the search, the failure the strict parsing above
+// exists to prevent.
+var logSearchParams = map[string]bool{
+	"query": true, "limit": true,
+	"providers": true, "models": true, "aliases": true, "status": true, "objects": true,
+	"selected_key_ids": true, "virtual_key_ids": true, "routing_rule_ids": true, "team_ids": true,
+	"customer_ids": true, "user_ids": true, "business_unit_ids": true, "project_ids": true,
+	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
+	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
+	"timezone": true, "min_latency": true, "max_latency": true, "min_tokens": true,
+	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true, "safeguard_classifier_only": true,
+	"cache_hit_types": true, "content_search": true, "request_id": true,
+	"roots_only": true, "group_sessions": true, "fallback_hops_only": true,
+}
+
+// logSearchListParams are the list filters parseHistogramFilters reads, each with
+// its parser. A value that parses to no entries (",", "[]") would leave the
+// filter unset and so lift the restriction, so the search refuses it.
+var logSearchListParams = map[string]func(string) []string{
+	"providers": parseCommaSeparated, "models": parseCommaSeparated, "aliases": parseCommaSeparated,
+	"status": parseCommaSeparated, "objects": parseCommaSeparated, "selected_key_ids": parseCommaSeparated,
+	"virtual_key_ids": parseCommaSeparated, "routing_rule_ids": parseCommaSeparated, "team_ids": parseCommaSeparated,
+	"customer_ids": parseCommaSeparated, "user_ids": parseCommaSeparated, "business_unit_ids": parseCommaSeparated,
+	"project_ids": parseCommaSeparated, "routing_engine_used": parseCommaSeparated, "stop_reasons": parseCommaSeparated,
+	"cache_hit_types": parseCommaSeparated, "user_agents": parseStringArrayParam, "apps": parseStringArrayParam,
+}
+
+// parseLogSearchFilters reads the search route's filters: the histogram set,
+// with its malformed bounds refused rather than dropped, plus roots_only,
+// group_sessions and fallback_hops_only, which that parser does not read. They are read so the search
+// can refuse them; ignored, they would widen the result. On a refusal it has
+// already written the 400 and returns false.
+func parseLogSearchFilters(ctx *fasthttp.RequestCtx) (*logstore.SearchFilters, bool) {
+	// Every parameter but query (one phrasing each) and metadata_<key> (any of
+	// its values) is read once, by Peek, so a repeat is refused rather than
+	// silently ignored. A metadata parameter that names no key or no value is
+	// refused too: dropped by the parser, it would lift the filter it asked for.
+	seen := make(map[string]bool)
+	for name, value := range ctx.QueryArgs().All() {
+		key := string(name)
+		if metadataKey, isMetadata := strings.CutPrefix(key, "metadata_"); isMetadata {
+			if metadataKey == "" || len(parseMetadataFilterValues(string(value))) == 0 {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s must name a metadata key and at least one value", key))
+				return nil, false
+			}
+			continue
+		}
+		if !logSearchParams[key] {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s is not a filter semantic log search can apply", key))
+			return nil, false
+		}
+		if key != "query" && seen[key] {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s is given more than once; send it once, with every value in it", key))
+			return nil, false
+		}
+		seen[key] = true
+	}
+	for _, param := range logSearchStrictParams {
+		if raw := string(ctx.QueryArgs().Peek(param.name)); raw != "" {
+			if err := param.parse(raw); err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid %s: %q", param.name, raw))
+				return nil, false
+			}
+		}
+	}
+	for name, parse := range logSearchListParams {
+		if raw := string(ctx.QueryArgs().Peek(name)); raw != "" && len(parse(raw)) == 0 {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s must name at least one value", name))
+			return nil, false
+		}
+	}
+	filters := parseFilterArgs(ctx)
+	if filters == nil {
+		return nil, false
+	}
+	for _, flag := range []struct {
+		name string
+		dst  *bool
+	}{{"roots_only", &filters.RootsOnly}, {"group_sessions", &filters.GroupSessions}, {"fallback_hops_only", &filters.FallbackHopsOnly}} {
+		if raw := string(ctx.QueryArgs().Peek(flag.name)); raw != "" {
+			val, err := strconv.ParseBool(raw)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid %s: %q", flag.name, raw))
+				return nil, false
+			}
+			*flag.dst = val
+		}
+	}
+	return filters, true
+}
+
+// getLogTrace returns the causal chain behind one request: its retries, every
+// fallback hop in order, and each hop's error, guardrail, cache and latency
+// detail. The id can be the root request or any of its fallback hops. Reads go
+// through the log manager, so the caller's access scope applies to every row.
+func (h *LoggingHandler) getLogTrace(ctx *fasthttp.RequestCtx) {
+	id, ok := ctx.UserValue("id").(string)
+	if !ok || id == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "log id is required")
+		return
+	}
+	var reader logstore.TraceReader = h.logManager
+	if h.contentWithheld(ctx) {
+		reader = withholdingTraceReader{reader}
+	}
+	trace, err := logstore.BuildRequestTrace(ctx, reader, id)
+	if errors.Is(err, logstore.ErrNotFound) {
+		SendError(ctx, fasthttp.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to build request trace: %v", err))
+		return
+	}
+	SendJSON(ctx, trace)
 }
 
 // getLogByID handles GET /api/logs/{id} - Get a single log entry by ID including raw_request and raw_response
@@ -996,7 +1309,9 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.contentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, err := h.logRedactionMappingResolver.ResolveLogRedactionMapping(ctx, log)
 		if err != nil {
 			logger.Error("failed to resolve redaction mapping for log %s: %v", id, err)
@@ -1144,10 +1459,15 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -1297,14 +1617,17 @@ func parseAgentCorrelationIDFilter(ctx *fasthttp.RequestCtx, filters *logstore.S
 	filters.AgentCorrelationID = strings.TrimSpace(string(ctx.QueryArgs().Peek("agent_correlation_id")))
 }
 
-// parseComplexityFilters extracts the structured complexity filters shared by
-// log search, aggregate, and histogram endpoints.
+// parseComplexityFilters extracts the structured complexity and model routing
+// filters shared by log search, aggregate, and histogram endpoints.
 func parseComplexityFilters(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
 	if complexityTiers := string(ctx.QueryArgs().Peek("complexity_tiers")); complexityTiers != "" {
 		filters.ComplexityTiers = parseCommaSeparated(complexityTiers)
 	}
 	if complexityMechanisms := string(ctx.QueryArgs().Peek("complexity_mechanisms")); complexityMechanisms != "" {
 		filters.ComplexityMechanisms = parseCommaSeparated(complexityMechanisms)
+	}
+	if modelRouterIDs := string(ctx.QueryArgs().Peek("model_router_ids")); modelRouterIDs != "" {
+		filters.ModelRouterIDs = parseCommaSeparated(modelRouterIDs)
 	}
 }
 
@@ -1317,12 +1640,22 @@ func parseToolCallNamesFilter(ctx *fasthttp.RequestCtx, filters *logstore.Search
 	}
 }
 
-// parseGuardrailOutcomesFilter reads the comma-separated guardrail_outcomes
-// query param ("blocked", "detected") into filters. Shared like
-// parseToolCallNamesFilter so the guardrail incidents list and its counts agree.
-func parseGuardrailOutcomesFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
-	if outcomes := string(ctx.QueryArgs().Peek("guardrail_outcomes")); outcomes != "" {
-		filters.GuardrailOutcomes = parseCommaSeparated(outcomes)
+// parseGuardrailFilters reads the comma-separated guardrail query params into
+// filters: guardrail_outcomes ("blocked", "detected") and the guardrail match
+// filters (guardrail_actions, guardrail_rule_ids, guardrail_profile_ids,
+// guardrail_phases). Shared like parseToolCallNamesFilter so the guardrail
+// incidents list and its counts agree.
+func parseGuardrailFilters(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
+	for param, target := range map[string]*[]string{
+		"guardrail_outcomes":    &filters.GuardrailOutcomes,
+		"guardrail_actions":     &filters.GuardrailActions,
+		"guardrail_rule_ids":    &filters.GuardrailRuleIDs,
+		"guardrail_profile_ids": &filters.GuardrailProfileIDs,
+		"guardrail_phases":      &filters.GuardrailPhases,
+	} {
+		if values := string(ctx.QueryArgs().Peek(param)); values != "" {
+			*target = parseCommaSeparated(values)
+		}
 	}
 }
 
@@ -1341,9 +1674,18 @@ func parseTopicIDsFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilte
 	return true
 }
 
-// parseHistogramFilters extracts common filter parameters from query args. It
+// parseHistogramFilters extracts common filter parameters plus the bucket zone. It
 // returns nil after writing a 400 when a parameter is unusable.
 func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
+	if err := setHistogramTimezone(ctx); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return nil
+	}
+	return parseFilterArgs(ctx)
+}
+
+// parseFilterArgs extracts common filter parameters for routes that do not bucket by time.
+func parseFilterArgs(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	filters := &logstore.SearchFilters{}
 
 	if providers := string(ctx.QueryArgs().Peek("providers")); providers != "" {
@@ -1461,10 +1803,15 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -1523,7 +1870,7 @@ func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
 // getLogsModelHistogram handles GET /api/logs/histogram/models - Get time-bucketed model usage with success/error breakdown
 func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
-	if filters == nil {
+	if filters == nil || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
@@ -1782,13 +2129,29 @@ func ParseRankingLimit(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 	return true
 }
 
+// ParseModelGroupBy reads the group_by query param into filters.ModelGroupBy;
+// on an invalid value it writes a 400 and returns false.
+func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) bool {
+	switch groupBy := logstore.ModelGroupBy(ctx.QueryArgs().Peek("group_by")); groupBy {
+	case logstore.ModelGroupByModelProvider, logstore.ModelGroupByModel:
+		filters.ModelGroupBy = groupBy
+		return true
+	case "model_provider":
+		filters.ModelGroupBy = logstore.ModelGroupByModelProvider
+		return true
+	default:
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid group_by: %s. Expected model or model_provider", groupBy))
+		return false
+	}
+}
+
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 
@@ -1814,7 +2177,7 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return
 	}
@@ -2030,7 +2393,7 @@ const dashboardMCPTopToolsLimit = 10
 // rankings endpoints (period OR start_time/end_time, providers, models, status,
 // virtual_key_ids, team_ids, etc., plus metadata_<key> filters) and the MCP
 // filter params (tool_names, server_labels), plus the ranking row-cap params
-// (limit, all). Filters are parsed once and the
+// (limit, all) and the model grouping param (group_by). Filters are parsed once and the
 // histogram bucket size is derived once from the resolved time range, so every
 // section is computed against an identical window. All sub-queries run
 // concurrently; if any fails the whole request fails, so consumers always get a
@@ -2040,7 +2403,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
@@ -2057,6 +2420,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 			BucketSizeSeconds: bucketSizeSeconds,
 			StartTime:         filters.StartTime,
 			EndTime:           filters.EndTime,
+			Timezone:          logstore.BucketLocation(ctx).String(),
 		},
 		DimensionRankings: make(map[string]*logstore.DimensionRankingResult, len(dashboardRankingDimensions)),
 	}
@@ -2709,6 +3073,11 @@ func (h *LoggingHandler) recalculateLogCosts(ctx *fasthttp.RequestCtx) {
 	//   true  -> only logs that currently have no cost are recalculated
 	//   false -> every log matching the filters/time window is recalculated
 	missingCostOnly := filters.MissingCostOnly
+	// The job's match count would reveal which logs contain the searched text.
+	if filters.ContentSearch != "" && h.contentWithheld(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "searching log content requires permission to view log content")
+		return
+	}
 
 	// Enforce a single in-flight recalculation. If one exists, return it so the
 	// caller polls that job instead of starting a duplicate.
@@ -3353,6 +3722,11 @@ func (h *LoggingHandler) getMCPLogs(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
 	}
+	if h.mcpContentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
 }
@@ -3374,7 +3748,9 @@ func (h *LoggingHandler) getMCPLogByID(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get MCP log: %v", err))
 		return
 	}
-	if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.mcpContentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, resolveErr := h.mcpLogRedactionMappingResolver.ResolveMCPLogRedactionMapping(ctx, log)
 		if resolveErr != nil {
 			logger.Error("failed to resolve redaction mapping for MCP log %s: %v", id, resolveErr)
@@ -3735,6 +4111,9 @@ func (h *LoggingHandler) deleteMCPLogs(ctx *fasthttp.RequestCtx) {
 
 // parseMCPHistogramFilters extracts time range and MCP-specific filters for histogram queries.
 func parseMCPHistogramFilters(ctx *fasthttp.RequestCtx) (*logstore.MCPToolLogSearchFilters, error) {
+	if err := setHistogramTimezone(ctx); err != nil {
+		return nil, err
+	}
 	return parseMCPFilters(ctx)
 }
 

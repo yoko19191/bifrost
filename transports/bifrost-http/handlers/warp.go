@@ -42,6 +42,11 @@ type WarpHandler struct {
 	// log rather than once at startup, so toggling the flag takes effect
 	// without a restart. Nil means ungated.
 	enabled func() bool
+	// virtualKeyCache and virtualKeyStore resolve Warp's own virtual key; see warpVirtualKey.
+	virtualKeyCache func() VirtualKeyCache
+	virtualKeyStore virtualKeyByIDStore
+	// logContentAccess, when set, keeps chat from callers who may not read log content.
+	logContentAccess LogContentAccessChecker
 }
 
 // NewWarpLogReader adapts a log manager to what Warp reads through. Exported so
@@ -70,6 +75,10 @@ type WarpResolvers struct {
 	// caller's reads. Nil leaves Warp reading that off the request's own
 	// query scope, which is all an OSS deployment has.
 	CallerRestriction warp.CallerRestrictionResolver
+	// VirtualKeys serves the by-ID lookup of Warp's own virtual key from
+	// governance's in-memory store. A func because that store exists only once
+	// the server has bootstrapped; nil, or a nil result, falls back to a store read.
+	VirtualKeys func() VirtualKeyCache
 }
 
 // warpVirtualKeyDecorator builds the overlay describe_virtual_key applies to a
@@ -151,7 +160,10 @@ func NewWarpHandler(store configstore.ConfigStore, loggerPlugin *logging.LoggerP
 	if logsStore != nil {
 		opts = append(opts, warp.WithConversationStore(logsStore))
 	}
-	handler := &WarpHandler{service: warp.NewService(store, opts...), sidekiqRunner: runner, enabled: enabled}
+	handler := &WarpHandler{service: warp.NewService(store, opts...), sidekiqRunner: runner, enabled: enabled, virtualKeyCache: resolvers.VirtualKeys}
+	if store != nil {
+		handler.virtualKeyStore = store
+	}
 	handler.backfillStore, _ = store.(warpBackfillJobStore)
 	handler.service.RegisterBackfill(runner)
 	if loggerPlugin != nil {
@@ -196,8 +208,20 @@ func (h *WarpHandler) isEnabled() bool {
 // a feature nobody can use should not be paying for them. Logs written while it
 // was off can be indexed afterwards with a backfill.
 func (h *WarpHandler) indexLog(ctx context.Context, entry *logstore.Log) {
-	if !h.isEnabled() {
+	// With no indexer (Warp enabled without a vector store) IndexLog does nothing,
+	// so there is no reason to parse the row below.
+	if !h.isEnabled() || !h.service.IndexesLogs() {
 		return
+	}
+	// The logging writer serializes a row and drops its parsed payloads when it
+	// queues it. The indexer builds its text from the parsed messages and, without
+	// them, falls back to the stored search summary, so rebuild them here. Only for
+	// rows the indexer could embed: an embedding or image request would be parsed
+	// in full and then rejected.
+	if warp.IndexableLog(entry) {
+		if err := entry.DeserializeFields(); err != nil {
+			return
+		}
 	}
 	h.service.IndexLog(ctx, entry)
 }
@@ -213,6 +237,32 @@ func (h *WarpHandler) gated(next fasthttp.RequestHandler) fasthttp.RequestHandle
 		}
 		next(ctx)
 	}
+}
+
+// SetLogContentAccessChecker wires the optional log content gate for chat and stored conversations.
+func (h *WarpHandler) SetLogContentAccessChecker(checker LogContentAccessChecker) {
+	h.logContentAccess = checker
+}
+
+// requireLogContentAccess keeps chat from callers who may not read log content: Warp quotes
+// prompts and responses and finds logs by what they say, so metrics-only access cannot be kept.
+func (h *WarpHandler) requireLogContentAccess(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if h.logContentAccess != nil && !h.logContentAccess.CanViewLogContent(ctx) {
+			SendError(ctx, fasthttp.StatusForbidden, "Warp reads log content, which your role does not allow")
+			return
+		}
+		next(ctx)
+	}
+}
+
+// SearchLogs serves GET /api/logs/search from Warp's log index. It needs the
+// Warp feature flag on; the index itself reports when it is not set up.
+func (h *WarpHandler) SearchLogs(ctx context.Context, queries []string, filters *logstore.SearchFilters, limit int) (warp.SemanticSearchResult, error) {
+	if !h.isEnabled() {
+		return warp.SemanticSearchResult{}, warp.ErrUnavailable
+	}
+	return h.service.SearchLogs(ctx, queries, filters, limit)
 }
 
 // Service exposes the underlying service to in-process callers.
@@ -248,15 +298,17 @@ func (h *WarpHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.Bi
 	// The 503 body carries a machine-readable reason, which is what keeps
 	// "present but unusable" distinguishable from "absent" - the concern the
 	// gate was there for in the first place.
-	r.POST("/api/warp/chat", lib.ChainMiddlewares(h.gated(h.chat), middlewares...))
+	r.POST("/api/warp/chat", lib.ChainMiddlewares(h.gated(h.requireLogContentAccess(h.chat)), middlewares...))
 
 	// History rides on the same middleware chain. Every route resolves its owner
 	// from the request context, so an unauthenticated deployment shares one
 	// history and an authenticated one gives each person their own, with no
 	// second code path between them.
 	if h.service.HasHistory() {
+		// A stored thread quotes log content as chat does, so reading one needs the same access.
+		// The list carries only titles, taken from the caller's own questions.
 		r.GET("/api/warp/conversations", lib.ChainMiddlewares(h.gated(h.listConversations), middlewares...))
-		r.GET("/api/warp/conversations/{id}", lib.ChainMiddlewares(h.gated(h.getConversation), middlewares...))
+		r.GET("/api/warp/conversations/{id}", lib.ChainMiddlewares(h.gated(h.requireLogContentAccess(h.getConversation)), middlewares...))
 		r.DELETE("/api/warp/conversations/{id}", lib.ChainMiddlewares(h.gated(h.deleteConversation), middlewares...))
 	}
 }

@@ -61,8 +61,10 @@ type GovernanceScope struct {
 	UserID         string
 	TeamID         string
 	TeamName       string
+	TeamIDs        []string // every team the request is attributed to; TeamID is the primary one
 	CustomerID     string
 	CustomerName   string
+	CustomerIDs    []string // every customer the request is attributed to; CustomerID is the primary one
 }
 
 // EvaluationContext holds all data needed for routing rule evaluation
@@ -350,33 +352,39 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 	return finalDecision, nil
 }
 
-// selectWeightedTarget picks one target from the slice using weighted random selection.
-// Each target's Weight contributes proportionally to its probability of being chosen.
+// selectWeightedTarget picks one routing rule target by weight; see pickWeighted.
+func selectWeightedTarget(targets []configstoreTables.TableRoutingTarget) (configstoreTables.TableRoutingTarget, bool) {
+	return pickWeighted(targets, func(t configstoreTables.TableRoutingTarget) float64 { return t.Weight })
+}
+
+// pickWeighted picks one target from the slice using weighted random selection.
+// Each target's weight contributes proportionally to its probability of being chosen.
 // Weights do not need to be normalised to 100; the function normalises internally.
 // Returns ok=false only when len(targets)==0 or all targets have negative weights (filtered out).
 // When all valid targets have weight==0 the function falls back to uniform random selection
 // and still returns ok=true, so zero-weight targets are valid and handled.
-func selectWeightedTarget(targets []configstoreTables.TableRoutingTarget) (configstoreTables.TableRoutingTarget, bool) {
+func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
+	var zero T
 	if len(targets) == 0 {
-		return configstoreTables.TableRoutingTarget{}, false
+		return zero, false
 	}
 
 	// Filter out negative weights as a precaution against malformed DB data.
 	// Negative weights are blocked at write time by validateRoutingTargets, but
 	// we guard here defensively so a bad row cannot corrupt the cumulative range.
-	valid := make([]configstoreTables.TableRoutingTarget, 0, len(targets))
+	valid := make([]T, 0, len(targets))
 	for _, t := range targets {
-		if t.Weight >= 0 {
+		if weight(t) >= 0 {
 			valid = append(valid, t)
 		}
 	}
 	if len(valid) == 0 {
-		return configstoreTables.TableRoutingTarget{}, false
+		return zero, false
 	}
 
 	total := 0.0
 	for _, t := range valid {
-		total += t.Weight
+		total += weight(t)
 	}
 
 	// All weights are 0 — select uniformly at random among valid targets.
@@ -391,7 +399,7 @@ func selectWeightedTarget(targets []configstoreTables.TableRoutingTarget) (confi
 	r := rand.Float64() * total
 	cumulative := 0.0
 	for _, t := range valid {
-		cumulative += t.Weight
+		cumulative += weight(t)
 		if r < cumulative {
 			return t, true
 		}
@@ -401,6 +409,10 @@ func selectWeightedTarget(targets []configstoreTables.TableRoutingTarget) (confi
 
 // buildScopeChain orders the scopes a request matches rules at, most specific first:
 // VirtualKey > User > Team > Customer > Global. First match within an iteration wins.
+//
+// A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
+// the rest of TeamIDs in order, so a rule for any of the request's teams is eligible and the winner
+// is deterministic. Customers are walked the same way: CustomerID first, then the rest of CustomerIDs.
 //
 // A scope is present when the request has an identifier for it, and every identifier arrives the same
 // way: the user level is independent of the others, so a session-authenticated request carrying no
@@ -417,7 +429,19 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
 	appendScope("team", scope.TeamID)
+	for _, id := range scope.TeamIDs {
+		if id == scope.TeamID {
+			continue
+		}
+		appendScope("team", id)
+	}
 	appendScope("customer", scope.CustomerID)
+	for _, id := range scope.CustomerIDs {
+		if id == scope.CustomerID {
+			continue
+		}
+		appendScope("customer", id)
+	}
 
 	// Global level (lowest precedence), and the only one every request matches at.
 	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})
